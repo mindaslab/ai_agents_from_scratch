@@ -7,9 +7,11 @@ supports three ways of asking:
   2. One-shot from stdin:      echo "Why is the sky blue?" | uv run ask
   3. Interactive REPL:         uv run ask   (with a terminal on stdin)
 
-In the REPL, each question is sent on its own: there is no memory, history,
-or conversation context between turns. Every answer is generated from scratch
-using only the question just typed.
+The REPL has in-session memory: each question is sent together with the whole
+conversation so far (previous user questions and assistant answers), so
+follow-up questions like "and why?" can use earlier turns as context. The
+history lives only in memory for that run: one-shot invocations start fresh,
+and `/reset` clears the REPL history during a session.
 
 Requests go to ollama.com, either directly with an API key or through a
 signed-in local Ollama daemon running the same cloud model:
@@ -53,8 +55,13 @@ DEFAULT_LOCAL_HOST = "http://localhost:11434"
 # cannot hang the CLI (or the REPL) forever.
 REQUEST_TIMEOUT = 300
 
-# Commands accepted at the REPL prompt to leave the loop.
+# Words typed at the REPL prompt to leave the loop.
 REPL_EXIT_WORDS = {"exit", "quit"}
+
+# Slash commands typed at the REPL prompt to forget the conversation so far.
+# They use a leading slash so a normal question about "resetting" is not
+# mistaken for a command.
+REPL_RESET_WORDS = {"/reset", "/clear"}
 
 
 # ---------------------------------------------------------------------------
@@ -129,24 +136,26 @@ def _hosted_client(api_key):
     )
 
 
-def _ask(client, model, question):
-    """Send one question to `model` through `client` and stream the answer.
+def _ask(client, model, messages):
+    """Send `messages` to `model` and stream the answer to stdout.
+
+    `messages` is the full conversation payload: a list of
+    `{"role": "user" | "assistant", "content": "..."}` dicts, containing any
+    earlier turns plus the current question. Including earlier turns is what
+    gives the chat its memory.
 
     `client.chat(..., stream=True)` returns an iterator of `ChatResponse`
     chunks, each carrying a piece of `message.content`. We print each non-empty
-    piece as it arrives and flush immediately so the answer appears live.
-
-    The message list contains only `question`, so every call is independent:
-    there is no memory or history across calls.
+    piece as it arrives and flush immediately so the answer appears live, while
+    also collecting the pieces so the caller can store the complete answer in
+    the conversation history. Returns the full answer as a string.
     """
+    parts = []
     try:
-        for chunk in client.chat(
-            model=model,
-            messages=[{"role": "user", "content": question}],
-            stream=True,
-        ):
+        for chunk in client.chat(model=model, messages=messages, stream=True):
             content = chunk.message.content
             if content:
+                parts.append(content)
                 print(content, end="", flush=True)
         print()  # Finish the streamed answer with a newline.
     except BrokenPipeError:
@@ -158,7 +167,7 @@ def _ask(client, model, question):
             os.dup2(devnull, sys.stdout.fileno())
         except OSError:
             pass
-        return
+    return "".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -231,17 +240,25 @@ def _ensure_local_server(local_host):
 
 
 # ---------------------------------------------------------------------------
-# Session: backend selection and fallback for one CLI run
+# Session: conversation memory, backend selection, and fallback
 # ---------------------------------------------------------------------------
 
 
 class _Session:
-    """Asks questions and remembers which backend to use for this run.
+    """Asks questions, remembers the conversation, and selects a backend.
 
-    The preference is hosted-first: if OLLAMA_API_KEY is set we try
+    Memory: `_history` holds the conversation so far as a list of
+    `{"role": "user" | "assistant", "content": str}` messages. Each new
+    question is sent together with the whole history, so the model can use
+    past turns as context. History exists only in this object (in memory) for
+    the lifetime of the run; separate invocations start empty, and `reset()`
+    forgets everything.
+
+    Fallback: the preference is hosted-first. If OLLAMA_API_KEY is set we try
     https://ollama.com. If the key is missing or rejected (HTTP 401/403), the
     session switches permanently to the signed-in local Ollama daemon for the
     rest of this run, so the REPL does not re-send a bad key on every question.
+    The same conversation history is included in the local requests too.
     """
 
     def __init__(self):
@@ -255,20 +272,51 @@ class _Session:
         self._local_host = _local_endpoint()
         # Last hosted error, used to make the final failure message clearer.
         self._hosted_error = None
+        # In-memory conversation history: earlier turns sent as context on
+        # every later question. Starts empty for every new `_Session`.
+        self._history = []
+
+    def reset(self):
+        """Forget the conversation so far; the next question starts fresh."""
+        self._history.clear()
 
     def ask(self, question):
-        """Ask one standalone question; stream the answer to stdout.
+        """Ask one question, augmented with the conversation so far.
+
+        Builds the request from all stored history plus the new question,
+        streams the answer to stdout, then records both the user question and
+        the assistant answer in `_history`. History is only updated after a
+        successful answer, so a failed/interrupted request does not leave a
+        dangling user turn behind.
 
         Returns True when an answer was streamed successfully, False after
-        printing an error to stderr. Each call is independent: no messages are
-        carried over from previous calls.
+        printing an error to stderr.
+        """
+        user_message = {"role": "user", "content": question}
+        # Snapshot of the full context to send: past messages, then this one.
+        messages = [*self._history, user_message]
+
+        answer = self._send(messages)
+        if answer is None:
+            return False
+
+        # Append both sides of the turn so the next question can refer to it.
+        self._history.append(user_message)
+        self._history.append({"role": "assistant", "content": answer})
+        return True
+
+    def _send(self, messages):
+        """Send `messages` through the hosted or local backend.
+
+        Returns the assistant's answer text on success, or None after printing
+        an error to stderr. Handles the hosted-to-local fallback described in
+        the class docstring.
         """
         # --- Preferred path: direct hosted API on ollama.com ----------------
         if not self._use_local:
             try:
                 with _hosted_client(self._api_key) as client:
-                    _ask(client, HOSTED_MODEL, question)
-                return True
+                    return _ask(client, HOSTED_MODEL, messages)
             except ResponseError as e:
                 # HTTP error from ollama.com: e.status_code is the HTTP status
                 # and e.error is the server's message (e.g. "Unauthorized").
@@ -276,7 +324,7 @@ class _Session:
                 # back to local; anything else is a real error.
                 if e.status_code not in (401, 403):
                     print(f"error: {e}", file=sys.stderr)
-                    return False
+                    return None
                 self._hosted_error = str(e.error)
                 self._use_local = True
                 print(
@@ -287,7 +335,7 @@ class _Session:
             except Exception as e:
                 # Network errors, timeouts, or unexpected client failures.
                 print(f"error: {e}", file=sys.stderr)
-                return False
+                return None
 
         # --- Fallback path: local Ollama using the cloud model ---------------
         # Inference still runs on ollama.com; the local daemon supplies the
@@ -302,17 +350,16 @@ class _Session:
                     "or start Ollama",
                     file=sys.stderr,
                 )
-                return False
+                return None
 
         try:
             with Client(host=self._local_host, timeout=REQUEST_TIMEOUT) as client:
-                _ask(client, LOCAL_MODEL, question)
+                return _ask(client, LOCAL_MODEL, messages)
         except Exception as e:
             # Mark the daemon as unverified so the next turn re-checks it.
             self._local_ready = False
             print(f"error: {e}", file=sys.stderr)
-            return False
-        return True
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -321,17 +368,19 @@ class _Session:
 
 
 def _repl():
-    """Run the interactive prompt loop: question, answer, prompt again.
+    """Run the interactive prompt loop with in-session conversation memory.
 
-    Each turn is completely independent: the question is sent on its own with
-    no memory, history, or context from earlier turns. Leave with `exit`,
-    `quit`, or Ctrl-D. Ctrl-C cancels the current input/answer and returns to
-    the prompt (Ctrl-C at an empty prompt exits).
+    Each question is sent with the conversation so far, so follow-ups work.
+    Commands:
+      - `/reset` or `/clear` forget the conversation and start fresh
+      - `exit`, `quit`, or Ctrl-D leave the loop
+      - Ctrl-C cancels the current input/answer and returns to the prompt
+        (Ctrl-C at the prompt exits)
     """
     print(
         f"ask_ollama — {HOSTED_MODEL} via ollama.com\n"
-        "Each question is independent (no memory). "
-        "Type 'exit' or press Ctrl-D to quit."
+        "Follow-up questions include the conversation so far. "
+        "Type '/reset' to clear history, 'exit' or Ctrl-D to quit."
     )
     session = _Session()
     while True:
@@ -349,6 +398,13 @@ def _repl():
         if not question:
             # Empty line: just show the prompt again.
             continue
+
+        # Slash commands act on the local session rather than being sent to
+        # the model.
+        if question.lower() in REPL_RESET_WORDS:
+            session.reset()
+            print("History cleared.")
+            continue
         if question.lower() in REPL_EXIT_WORDS:
             return 0
 
@@ -358,6 +414,8 @@ def _repl():
             session.ask(question)
         except KeyboardInterrupt:
             # Ctrl-C while an answer is streaming: abort this turn only.
+            # Because history is updated only on success, the interrupted
+            # question is not kept in memory.
             print("\n(interrupted)", file=sys.stderr)
 
 
@@ -367,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     Modes:
       - arguments given          -> answer that question once and exit
       - no arguments, stdin pipe -> read the question from stdin, answer once
-      - no arguments, terminal   -> start the interactive REPL
+      - no arguments, terminal   -> start the interactive REPL with memory
 
     Exit codes:
       0  success (or clean REPL exit)
@@ -382,7 +440,8 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     question = " ".join(args).strip()
 
-    # One-shot mode from arguments.
+    # One-shot mode from arguments. A fresh session has empty history, so
+    # one-shot answers are not augmented by context.
     if question:
         return 0 if _Session().ask(question) else 1
 
@@ -394,5 +453,6 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0 if _Session().ask(question) else 1
 
-    # No arguments and an interactive terminal: continuous chat prompt.
+    # No arguments and an interactive terminal: continuous chat prompt with
+    # conversation memory.
     return _repl()

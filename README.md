@@ -1,6 +1,6 @@
 # ask_ollama
 
-A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal. It can answer a single question from the command line or run as a simple interactive REPL (`uv run ask`) where each question is independent — no memory, history, or context between turns.
+A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal. It can answer a single question from the command line or run as an interactive REPL (`uv run ask`) that remembers the conversation so far, so follow-up questions can build on earlier turns.
 
 It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python client library and talks directly to the hosted API at `https://ollama.com` using the model `deepseek-v4.1-flash:1214`. If no valid API key is available, it falls back to a locally installed Ollama daemon that is signed in to ollama.com and runs the same cloud model as `deepseek-v4.1-flash:cloud`. Either way, inference happens on ollama.com, not on your machine.
 
@@ -56,18 +56,23 @@ Run with no arguments in a terminal to get a prompt:
 ```text
 $ uv run ask
 ask_ollama — deepseek-v4.1-flash:1214 via ollama.com
-Each question is independent (no memory). Type 'exit' or press Ctrl-D to quit.
-ask> What is 2+2?
-4
+Follow-up questions include the conversation so far. Type '/reset' to clear history, 'exit' or Ctrl-D to quit.
+ask> My favorite number is 17. Reply with only: OK
+OK
+ask> What is my favorite number? Reply with only the number.
+17
+ask> /reset
+History cleared.
 ask> exit
 ```
 
 - Type a question and press Enter; the answer streams to the terminal and the `ask> ` prompt appears again.
+- **Memory**: each question is sent together with the whole conversation so far (previous user messages and assistant answers), so follow-ups like "and why?" have context. See [Conversation memory](#conversation-memory).
+- `/reset` or `/clear` forgets the conversation and starts a fresh one; you stay in the REPL.
 - `exit`, `quit`, or Ctrl-D leave the REPL.
-- Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer and returns to the prompt.
-- Every turn is independent: each `client.chat` call sends only the current question, so there is **no memory, history, or context** between questions.
+- Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer (it is not added to memory) and returns to the prompt.
 - An empty line just shows the prompt again.
-- If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn.
+- If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn; the conversation history is preserved across that switch.
 
 ### Ways to pass the question
 
@@ -203,6 +208,28 @@ Content-Type: application/json
 
 The library parses the newline-delimited JSON response into `ChatResponse` objects; the code prints each non-empty `message.content` chunk as it arrives. HTTP errors raise `ollama.ResponseError` with `status_code` and `error` attributes, which the CLI uses to detect rejected keys.
 
+### Conversation memory
+
+In the REPL, `_Session` keeps an in-memory list of messages:
+
+```python
+[
+    {"role": "user", "content": "My favorite number is 17."},
+    {"role": "assistant", "content": "OK"},
+    {"role": "user", "content": "What is my favorite number?"},
+]
+```
+
+On each turn the complete list (all past turns plus the new question) is passed as `messages` to `client.chat`, so the model can use earlier turns as context. After a successful answer, both the user message and the assistant's full answer are appended to the history. A failed or Ctrl-C-interrupted request is not added to memory.
+
+Memory details:
+
+- **Scope**: only the current REPL run, in memory. Separate `uv run ask` invocations and one-shot mode (`uv run ask "..."` or piped stdin) always start with an empty conversation — nothing is written to disk.
+- **Clear it**: type `/reset` or `/clear` at the `ask> ` prompt. The next question starts a fresh conversation.
+- **Fallback**: if the session switches from hosted ollama.com to the local signed-in daemon, the same conversation list is sent to the local cloud model, so context is preserved.
+- **Size**: the history grows for the duration of the session; nothing is trimmed or summarized automatically. Start a new REPL or `/reset` to shrink it.
+- The conversation list is sent verbatim, so keep in mind that earlier questions and answers (including any sensitive text) are included in every later request.
+
 ### Hosted vs. local model names
 
 | Path                        | Client host                       | Model                        | Auth                            |
@@ -218,6 +245,7 @@ The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model n
 - If the hosted API returns `401 Unauthorized` or `403 Forbidden` → print a note to stderr and use the local fallback.
 - Any other hosted error (unknown model, network outage, etc.) is reported and the tool exits with code 1 instead of silently trying the fallback.
 - The backend choice is remembered for the lifetime of the run (`_Session`), so in the REPL a rejected key causes only one warning on the first question, then the remaining turns go straight to the local fallback.
+- The conversation history is preserved when the fallback happens (the same `messages` list is sent to the local cloud model).
 - If the local server is not reachable, `OLLAMA_HOST` points at localhost, and the `ollama` binary exists, the tool starts `ollama serve` detached, waits up to ~10 seconds, and retries.
 
 ### Exit codes
@@ -293,6 +321,7 @@ To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST
 
 ## Limitations
 
-- No conversation memory: each `client.chat` call sends only the current question. Even in the REPL, every question is answered independently with no history, context, or system prompt.
+- Conversation memory is in-process only: it lasts for one REPL session and is never saved to disk. One-shot calls and separate invocations have no memory of earlier runs.
+- Memory is unbounded within a session: the full conversation is sent on every turn (no automatic trimming or summarization); use `/reset` or restart to clear it.
 - Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.
-- No tool calling, vision, or other capabilities are exposed — it just sends a text question and prints the answer.
+- No tool calling, vision, or other capabilities are exposed — it just sends text messages and prints the answer.
