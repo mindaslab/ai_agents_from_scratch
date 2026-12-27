@@ -7,6 +7,7 @@ dependencies = []
 
 [project.scripts]
 ask_ollama = "ask_ollama:main"
+ask = "ask_ollama:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.10"]
