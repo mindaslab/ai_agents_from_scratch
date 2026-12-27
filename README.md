@@ -1,6 +1,6 @@
 # ask_ollama
 
-A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal.
+A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal. It can answer a single question from the command line or run as a simple interactive REPL (`uv run ask`) where each question is independent — no memory, history, or context between turns.
 
 It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python client library and talks directly to the hosted API at `https://ollama.com` using the model `deepseek-v4.1-flash:1214`. If no valid API key is available, it falls back to a locally installed Ollama daemon that is signed in to ollama.com and runs the same cloud model as `deepseek-v4.1-flash:cloud`. Either way, inference happens on ollama.com, not on your machine.
 
@@ -42,11 +42,32 @@ On first use, `uv` creates the virtual environment, installs the project's depen
 ## Usage
 
 ```sh
-uv run ask "Why is the sky blue?"
+uv run ask "Why is the sky blue?"    # one-shot answer
 uv run ask_ollama "Why is the sky blue?"
+uv run ask                           # interactive REPL
 ```
 
 Both names point to the same `main` function in `src/ask_ollama/__init__.py`.
+
+### Interactive REPL
+
+Run with no arguments in a terminal to get a prompt:
+
+```text
+$ uv run ask
+ask_ollama — deepseek-v4.1-flash:1214 via ollama.com
+Each question is independent (no memory). Type 'exit' or press Ctrl-D to quit.
+ask> What is 2+2?
+4
+ask> exit
+```
+
+- Type a question and press Enter; the answer streams to the terminal and the `ask> ` prompt appears again.
+- `exit`, `quit`, or Ctrl-D leave the REPL.
+- Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer and returns to the prompt.
+- Every turn is independent: each `client.chat` call sends only the current question, so there is **no memory, history, or context** between questions.
+- An empty line just shows the prompt again.
+- If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn.
 
 ### Ways to pass the question
 
@@ -59,6 +80,9 @@ uv run ask Explain Rayleigh scattering briefly
 
 # Read the question from stdin
 echo "Summarize this: Ollama runs large language models." | uv run ask
+
+# No arguments in a terminal starts the interactive REPL
+uv run ask
 
 # Stream and truncate long output
 uv run ask "Write a short poem about the sky" | head -c 200
@@ -193,15 +217,16 @@ The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model n
 - If `OLLAMA_API_KEY` is missing or empty → go straight to the local fallback.
 - If the hosted API returns `401 Unauthorized` or `403 Forbidden` → print a note to stderr and use the local fallback.
 - Any other hosted error (unknown model, network outage, etc.) is reported and the tool exits with code 1 instead of silently trying the fallback.
+- The backend choice is remembered for the lifetime of the run (`_Session`), so in the REPL a rejected key causes only one warning on the first question, then the remaining turns go straight to the local fallback.
 - If the local server is not reachable, `OLLAMA_HOST` points at localhost, and the `ollama` binary exists, the tool starts `ollama serve` detached, waits up to ~10 seconds, and retries.
 
 ### Exit codes
 
-| Code | Meaning                                  |
-| ---- | ---------------------------------------- |
-| `0`  | Answer streamed successfully             |
-| `1`  | Request, authentication, or server error |
-| `2`  | No question was given (usage error)      |
+| Code | Meaning                                       |
+| ---- | --------------------------------------------- |
+| `0`  | Answer streamed successfully (or clean REPL exit) |
+| `1`  | Request, authentication, or server error      |
+| `2`  | No question given on piped stdin (usage error) |
 
 ## Troubleshooting
 
@@ -268,6 +293,6 @@ To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST
 
 ## Limitations
 
-- Single-turn only: each invocation sends one user message; there is no conversation history or system prompt option.
+- No conversation memory: each `client.chat` call sends only the current question. Even in the REPL, every question is answered independently with no history, context, or system prompt.
 - Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.
 - No tool calling, vision, or other capabilities are exposed — it just sends a text question and prints the answer.

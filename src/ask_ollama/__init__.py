@@ -1,19 +1,23 @@
-"""Ask a question to a model hosted on ollama.com.
+"""Ask questions to a model hosted on ollama.com.
 
-This module is a small CLI built on the official `ollama` Python client. The
-client handles HTTP, JSON and streaming, so the code here only has to deal
-with:
+This module is a small CLI built on the official `ollama` Python client. It
+supports three ways of asking:
 
-1. Configuration: reading `.env` (OLLAMA_API_KEY, OLLAMA_HOST) and the shell
-   environment.
-2. Input: joining CLI arguments, or reading the question from stdin.
-3. Hosted request: asking ollama.com with the cloud model
-   `deepseek-v4.1-flash:1214` using an API key.
-4. Fallback: if there is no API key, or ollama.com rejects it, ask a locally
-   running Ollama daemon for the same cloud model as
-   `deepseek-v4.1-flash:cloud`. Inference still runs on ollama.com; the local
-   daemon just supplies the signed-in authentication and starts itself if
-   needed.
+  1. One-shot from arguments:  uv run ask "Why is the sky blue?"
+  2. One-shot from stdin:      echo "Why is the sky blue?" | uv run ask
+  3. Interactive REPL:         uv run ask   (with a terminal on stdin)
+
+In the REPL, each question is sent on its own: there is no memory, history,
+or conversation context between turns. Every answer is generated from scratch
+using only the question just typed.
+
+Requests go to ollama.com, either directly with an API key or through a
+signed-in local Ollama daemon running the same cloud model:
+
+  - Hosted (preferred): https://ollama.com with `deepseek-v4.1-flash:1214`
+    and `Authorization: Bearer <OLLAMA_API_KEY>`.
+  - Fallback: local daemon at OLLAMA_HOST with `deepseek-v4.1-flash:cloud`
+    (the local alias for the same cloud model), using the signed-in session.
 """
 
 import os
@@ -45,9 +49,12 @@ LOCAL_MODEL = "deepseek-v4.1-flash:cloud"
 # Where the local Ollama daemon listens unless OLLAMA_HOST overrides it.
 DEFAULT_LOCAL_HOST = "http://localhost:11434"
 
-# Upper bound for the streaming request, in seconds, so a stuck connection
-# cannot hang the CLI forever.
+# Upper bound for a streaming request, in seconds, so a stuck connection
+# cannot hang the CLI (or the REPL) forever.
 REQUEST_TIMEOUT = 300
+
+# Commands accepted at the REPL prompt to leave the loop.
+REPL_EXIT_WORDS = {"exit", "quit"}
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +120,7 @@ def _hosted_client(api_key):
 
     The API key is sent as a bearer token, exactly as ollama.com expects for
     the hosted API. A fresh client is cheap and is closed by the `with` block
-    in `main`.
+    that uses it.
     """
     return Client(
         host=HOSTED_HOST,
@@ -128,6 +135,9 @@ def _ask(client, model, question):
     `client.chat(..., stream=True)` returns an iterator of `ChatResponse`
     chunks, each carrying a piece of `message.content`. We print each non-empty
     piece as it arrives and flush immediately so the answer appears live.
+
+    The message list contains only `question`, so every call is independent:
+    there is no memory or history across calls.
     """
     try:
         for chunk in client.chat(
@@ -221,76 +231,168 @@ def _ensure_local_server(local_host):
 
 
 # ---------------------------------------------------------------------------
+# Session: backend selection and fallback for one CLI run
+# ---------------------------------------------------------------------------
+
+
+class _Session:
+    """Asks questions and remembers which backend to use for this run.
+
+    The preference is hosted-first: if OLLAMA_API_KEY is set we try
+    https://ollama.com. If the key is missing or rejected (HTTP 401/403), the
+    session switches permanently to the signed-in local Ollama daemon for the
+    rest of this run, so the REPL does not re-send a bad key on every question.
+    """
+
+    def __init__(self):
+        # Read the key once; .env has already been loaded by main().
+        self._api_key = (os.environ.get("OLLAMA_API_KEY") or "").strip()
+        # Without a key, skip the hosted attempt entirely.
+        self._use_local = not self._api_key
+        # Whether the local daemon has been confirmed reachable.
+        self._local_ready = False
+        # Where the local fallback lives (normalized once).
+        self._local_host = _local_endpoint()
+        # Last hosted error, used to make the final failure message clearer.
+        self._hosted_error = None
+
+    def ask(self, question):
+        """Ask one standalone question; stream the answer to stdout.
+
+        Returns True when an answer was streamed successfully, False after
+        printing an error to stderr. Each call is independent: no messages are
+        carried over from previous calls.
+        """
+        # --- Preferred path: direct hosted API on ollama.com ----------------
+        if not self._use_local:
+            try:
+                with _hosted_client(self._api_key) as client:
+                    _ask(client, HOSTED_MODEL, question)
+                return True
+            except ResponseError as e:
+                # HTTP error from ollama.com: e.status_code is the HTTP status
+                # and e.error is the server's message (e.g. "Unauthorized").
+                # 401/403 mean the key is bad or lacks permission, so fall
+                # back to local; anything else is a real error.
+                if e.status_code not in (401, 403):
+                    print(f"error: {e}", file=sys.stderr)
+                    return False
+                self._hosted_error = str(e.error)
+                self._use_local = True
+                print(
+                    f"note: ollama.com rejected OLLAMA_API_KEY ({self._hosted_error}); "
+                    "falling back to the signed-in local Ollama",
+                    file=sys.stderr,
+                )
+            except Exception as e:
+                # Network errors, timeouts, or unexpected client failures.
+                print(f"error: {e}", file=sys.stderr)
+                return False
+
+        # --- Fallback path: local Ollama using the cloud model ---------------
+        # Inference still runs on ollama.com; the local daemon supplies the
+        # signed-in session and forwards the `:cloud` model request.
+        if not self._local_ready:
+            self._local_ready = _ensure_local_server(self._local_host)
+            if not self._local_ready:
+                detail = f" ({self._hosted_error})" if self._hosted_error else ""
+                print(
+                    f"error: could not reach ollama.com{detail} or a local Ollama "
+                    f"server at {self._local_host}; set a valid OLLAMA_API_KEY "
+                    "or start Ollama",
+                    file=sys.stderr,
+                )
+                return False
+
+        try:
+            with Client(host=self._local_host, timeout=REQUEST_TIMEOUT) as client:
+                _ask(client, LOCAL_MODEL, question)
+        except Exception as e:
+            # Mark the daemon as unverified so the next turn re-checks it.
+            self._local_ready = False
+            print(f"error: {e}", file=sys.stderr)
+            return False
+        return True
+
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
+
+
+def _repl():
+    """Run the interactive prompt loop: question, answer, prompt again.
+
+    Each turn is completely independent: the question is sent on its own with
+    no memory, history, or context from earlier turns. Leave with `exit`,
+    `quit`, or Ctrl-D. Ctrl-C cancels the current input/answer and returns to
+    the prompt (Ctrl-C at an empty prompt exits).
+    """
+    print(
+        f"ask_ollama — {HOSTED_MODEL} via ollama.com\n"
+        "Each question is independent (no memory). "
+        "Type 'exit' or press Ctrl-D to quit."
+    )
+    session = _Session()
+    while True:
+        try:
+            question = input("ask> ").strip()
+        except EOFError:
+            # Ctrl-D: leave cleanly.
+            print()
+            return 0
+        except KeyboardInterrupt:
+            # Ctrl-C at the prompt: leave cleanly as well.
+            print()
+            return 0
+
+        if not question:
+            # Empty line: just show the prompt again.
+            continue
+        if question.lower() in REPL_EXIT_WORDS:
+            return 0
+
+        try:
+            # Errors are already printed by ask(); either way we return to the
+            # prompt so the user can try another question.
+            session.ask(question)
+        except KeyboardInterrupt:
+            # Ctrl-C while an answer is streaming: abort this turn only.
+            print("\n(interrupted)", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point.
 
+    Modes:
+      - arguments given          -> answer that question once and exit
+      - no arguments, stdin pipe -> read the question from stdin, answer once
+      - no arguments, terminal   -> start the interactive REPL
+
     Exit codes:
-      0  success (answer streamed to stdout)
+      0  success (or clean REPL exit)
       1  request, authentication or server error
-      2  no question supplied (usage error)
+      2  no question supplied on a pipe (usage error)
     """
     # Load .env before reading any configuration or credentials.
     _load_dotenv()
 
     # Join all positional arguments with spaces, so both quoted questions and
-    # unquoted ones work. With no arguments and a piped stdin, read stdin.
+    # unquoted ones work.
     args = sys.argv[1:] if argv is None else argv
     question = " ".join(args).strip()
-    if not question and not sys.stdin.isatty():
+
+    # One-shot mode from arguments.
+    if question:
+        return 0 if _Session().ask(question) else 1
+
+    # One-shot mode from piped/redirected stdin (not a terminal).
+    if not sys.stdin.isatty():
         question = sys.stdin.read().strip()
-    if not question:
-        print('usage: uv run ask "your question"', file=sys.stderr)
-        return 2
+        if not question:
+            print('usage: uv run ask "your question"', file=sys.stderr)
+            return 2
+        return 0 if _Session().ask(question) else 1
 
-    # --- Preferred path: direct hosted API on ollama.com -------------------
-    # Try this only when an API key is configured. A rejected key (401) or a
-    # forbidden key (403) falls back to the signed-in local Ollama; any other
-    # error is reported directly.
-    hosted_error = None
-    api_key = (os.environ.get("OLLAMA_API_KEY") or "").strip()
-    if api_key:
-        try:
-            with _hosted_client(api_key) as client:
-                _ask(client, HOSTED_MODEL, question)
-            return 0
-        except ResponseError as e:
-            # HTTP error from ollama.com: e.status_code is the HTTP status and
-            # e.error is the server's message (e.g. "Unauthorized").
-            if e.status_code not in (401, 403):
-                print(f"error: {e}", file=sys.stderr)
-                return 1
-            hosted_error = str(e.error)
-            print(
-                f"note: ollama.com rejected OLLAMA_API_KEY ({hosted_error}); "
-                "falling back to the signed-in local Ollama",
-                file=sys.stderr,
-            )
-        except Exception as e:
-            # Network errors, timeouts, or unexpected client failures.
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-
-    # --- Fallback path: local Ollama using the cloud model ------------------
-    # Inference still runs on ollama.com; the local daemon supplies the
-    # signed-in session and forwards the `:cloud` model request.
-    local_host = _local_endpoint()
-    if not _ensure_local_server(local_host):
-        detail = f" ({hosted_error})" if hosted_error else ""
-        print(
-            f"error: could not reach ollama.com{detail} or a local Ollama server at "
-            f"{local_host}; set a valid OLLAMA_API_KEY or start Ollama",
-            file=sys.stderr,
-        )
-        return 1
-
-    try:
-        with Client(host=local_host, timeout=REQUEST_TIMEOUT) as client:
-            _ask(client, LOCAL_MODEL, question)
-    except Exception as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    return 0
+    # No arguments and an interactive terminal: continuous chat prompt.
+    return _repl()
