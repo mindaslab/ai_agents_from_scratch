@@ -6,6 +6,8 @@ It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python 
 
 The client library handles HTTP, JSON, and streaming, so the implementation stays short: configuration, question input, streamed output, and fallback logic.
 
+Every question that talks to a model also writes a human-friendly Markdown transcript to `logs/YYYY-MM-DD-HH-MM-SS.md` (see [Logs](#logs)).
+
 ## Requirements
 
 - [`uv`](https://docs.astral.sh/uv/) (any recent version)
@@ -66,6 +68,7 @@ ask> exit
 - `exit`, `quit`, or Ctrl-D leave the REPL.
 - Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer and returns to the prompt.
 - Every turn is independent: each `client.chat` call sends only the current question, so there is **no memory, history, or context** between questions.
+- Each question that reaches the model writes its own `logs/YYYY-MM-DD-HH-MM-SS.md` transcript (one log file per REPL turn, and one per one-shot invocation). See [Logs](#logs).
 - An empty line just shows the prompt again.
 - If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn.
 
@@ -105,6 +108,80 @@ ask() { uv run --project /Users/mindaslab/code/learning_agents/start ask "$@"; }
 Then `ask "Why is the sky blue?"` works from anywhere.
 
 > Note: `uv run "Why is the sky blue?"` (with no command name) is not possible. `uv run` always treats its first non-option argument as an executable or script name, so it would look for a program literally named `Why is the sky blue?`.
+
+## Logs
+
+Each question that talks to a model writes one Markdown file under `logs/` in the project root, named by local start time:
+
+```text
+logs/2026-12-27-18-11-17.md
+```
+
+The format is `YYYY-MM-DD-HH-MM-SS.md` (e.g. `logs/2026-12-27-18-11-25.md`). If two runs happen in the same second, `-2`, `-3`, ... is appended to the time so nothing is overwritten.
+
+In the REPL, every turn is an independent question, so each answered turn gets its own timestamped log file. A one-shot invocation gets one log file.
+
+Each log is meant to be read top-to-bottom by a human:
+
+```markdown
+# ask_ollama log
+
+- **Started:** 2026-12-27 18:11:25 IST
+- **Attempts:** 2
+
+## Question
+
+```text
+Reply with exactly one word: logboth
+```
+
+## Attempt 1 — hosted
+
+- **Endpoint:** `https://ollama.com/api/chat`
+- **Model:** `deepseek-v4.1-flash:1214`
+- **Status:** error (401): Unauthorized
+
+### Prompt sent to model
+
+#### 1. user
+
+```text
+Reply with exactly one word: logboth
+```
+
+### Error
+
+```text
+Unauthorized
+```
+
+## Attempt 2 — local Ollama
+
+- **Endpoint:** `http://localhost:11434/api/chat`
+- **Model:** `deepseek-v4.1-flash:cloud`
+- **Status:** success
+
+### Prompt sent to model
+
+...
+
+### Response
+
+```text
+logboth
+```
+```
+
+Details:
+
+- A single successful hosted request gives one `Attempt` section: endpoint, model, status, the exact user message sent as prompt, and the streamed response text.
+- A rejected hosted key followed by the local fallback gives two `Attempt` sections in the same file: the 401 error first, then the successful local response. You can see exactly how the fallback worked.
+- Logs are written for every question where at least one model request was attempted, whether the final outcome is success or an error.
+- `logs/` is created on demand and is ignored by git (`.gitignore`).
+- The prompt/response content is stored verbatim, so logs can contain sensitive text; review or delete them as needed.
+- If the log cannot be written (for example a permission error), the CLI prints a warning to stderr and still returns the model's answer.
+
+The logging implementation lives in `src/ask_ollama/log.py` as a small `Transcript` class: `_Session.ask()` creates `Transcript(question)`, calls `record_attempt(...)` for each hosted/local attempt, and calls `save()`. Keep Markdown formatting and filename rules in `log.py` when changing the format.
 
 ## Configuration
 
@@ -264,12 +341,14 @@ start/
 ├── .env                 # Your local config (ignored by git)
 ├── .env.example         # Template for .env
 ├── .gitignore
+├── logs/                # Markdown prompt/response logs (created on demand, ignored by git)
 ├── pyproject.toml       # uv project, dependency on ollama, scripts (ask, ask_ollama)
 ├── README.md
 ├── uv.lock              # Locked dependency versions
 └── src/
     └── ask_ollama/
-        └── __init__.py  # CLI implementation using ollama.Client
+        ├── __init__.py  # CLI: config, requests, REPL, fallback
+        └── log.py       # Transcript class and Markdown log formatting
 ```
 
 ## Development
@@ -289,10 +368,11 @@ uv add ollama
 uv lock --upgrade-package ollama
 ```
 
-To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`.
+To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. Log files are written under `LOGS_DIR` in `src/ask_ollama/log.py` (`logs/` in the project root); inspect them with `ls -t logs/` and `cat logs/<file>.md`.
 
 ## Limitations
 
 - No conversation memory: each `client.chat` call sends only the current question. Even in the REPL, every question is answered independently with no history, context, or system prompt.
 - Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.
+- Logs are local Markdown files with no rotation or cleanup; they contain full prompts and responses, so delete `logs/` when you no longer need them.
 - No tool calling, vision, or other capabilities are exposed — it just sends a text question and prints the answer.
