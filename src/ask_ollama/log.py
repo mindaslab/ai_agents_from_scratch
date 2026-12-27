@@ -1,27 +1,29 @@
-"""Human-friendly Markdown logging for ask_ollama invocations.
+"""Human-friendly Markdown logging for ask_ollama sessions.
 
-Everything about logs lives here so the main CLI (`__init__.py`) only has to
-create a `Transcript`, record each model attempt, and call `save()`:
+A "session" is one CLI invocation:
 
-  - the `logs/` directory (project root, ignored by git)
-  - file names (`logs/YYYY-MM-DD-HH-MM-SS.md`, with `-2`, `-3`, ... on
-    same-second collisions)
-  - the Markdown layout: question, per-attempt endpoint/model/status, the
-    prompt messages sent, and the response or error
+  - one-shot mode: a single question -> one file
+  - interactive REPL: everything from startup until exit -> one file
+    (every question asked during the REPL is an "Exchange" section in it)
 
-A log is written for each invocation that makes at least one model attempt,
-whether that attempt succeeded or failed. Writing is best-effort: a failure
-to write a log prints a warning to stderr but never fails the user's request.
+All exchanges and their attempts (hosted first, then local fallback if needed)
+are written into one Markdown file named by the local session start time:
+`logs/YYYY-MM-DD-HH-MM-SS.md` (with `-2`, `-3`, ... only on same-second
+collisions). `save()` re-writes the same file as the session grows, so the log
+stays up to date after each question.
+
+Everything about log directory, filenames, and Markdown layout lives here;
+`__init__.py` only creates a `Transcript`, calls `begin_exchange(question)`,
+records attempts, and calls `save()`.
 """
 
 import sys
 from datetime import datetime
 from pathlib import Path
 
-# Directory where human-friendly Markdown logs are written, one file per
-# invocation. It lives in the project root (three levels up from this file:
-# src/ask_ollama/log.py -> src/ask_ollama -> src -> project root) and is
-# ignored by git via `.gitignore`.
+# Directory where human-friendly Markdown logs are written. It lives in the
+# project root (three levels up from this file: src/ask_ollama/log.py ->
+# src/ask_ollama -> src -> project root) and is ignored by git via `.gitignore`.
 LOGS_DIR = Path(__file__).resolve().parents[2] / "logs"
 
 
@@ -39,11 +41,12 @@ def _code_block(text, language="text"):
 
 
 class Transcript:
-    """One CLI invocation's prompt/response transcript, saved as Markdown.
+    """One session's question/response transcript, saved as Markdown.
 
-    Typical use in `__init__.py`:
+    Usage in `__init__.py`:
 
-        log = Transcript(question)
+        log = Transcript()                 # start of session (timestamped)
+        log.begin_exchange(question)       # start of each question (REPL turn)
         log.record_attempt(
             label="hosted",
             url=HOSTED_URL,
@@ -52,24 +55,45 @@ class Transcript:
             error=error,
             response=answer,
         )
-        log.save()
+        log.save()                         # write / update the session file
 
     `status == 0` means success; any non-zero value is treated as an error and
-    formatted with its status code and error message.
+    formatted with its status code and error message. Calling
+    `begin_exchange(question)` for each question appends new sections to the
+    same session file; the file name is fixed at the session's start time.
     """
 
-    def __init__(self, question):
-        self.question = question
+    def __init__(self, question=None):
         self.started_at = datetime.now()
-        self.attempts = []
+        self.exchanges = []
+        # Path is chosen on the first successful save and reused afterwards,
+        # so REPL updates overwrite the same file instead of creating -2, -3.
+        self.path = None
+        # Convenience for one-shot callers: passing a question immediately
+        # creates the first exchange.
+        if question is not None:
+            self.begin_exchange(question)
+
+    def begin_exchange(self, question):
+        """Start a new question in this session (a REPL turn)."""
+        exchange = {
+            "question": question,
+            "started_at": datetime.now(),
+            "attempts": [],
+        }
+        self.exchanges.append(exchange)
+        return exchange
 
     def record_attempt(self, *, label, url, model, status=0, error=None, response=""):
         """Record one model attempt: its prompt, status, and response/error.
 
-        The prompt messages recorded here are the same single user message the
-        CLI sends to the model (`[{"role": "user", "content": question}]`).
+        The attempt belongs to the most recent `begin_exchange()` call. The
+        prompt messages recorded here are the same single user message the CLI
+        sends to the model (`[{"role": "user", "content": question}]`).
         """
-        self.attempts.append(
+        if not self.exchanges:
+            raise RuntimeError("begin_exchange() must be called before record_attempt()")
+        self.exchanges[-1]["attempts"].append(
             {
                 "label": label,
                 "url": url,
@@ -77,81 +101,110 @@ class Transcript:
                 "status": status,
                 "error": error,
                 "response": response,
-                "messages": [{"role": "user", "content": self.question}],
+                "messages": [
+                    {"role": "user", "content": self.exchanges[-1]["question"]}
+                ],
             }
         )
 
+    @staticmethod
+    def _format_time(when):
+        """Format a datetime with the local timezone for reading."""
+        return when.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
     def format(self):
-        """Render the collected attempts as human-readable Markdown."""
+        """Render all exchanges in this session as human-readable Markdown."""
         lines = [
             "# ask_ollama log",
             "",
-            f"- **Started:** "
-            f"{self.started_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-            f"- **Attempts:** {len(self.attempts)}",
-            "",
-            "## Question",
-            "",
-            _code_block(self.question),
+            f"- **Started:** {self._format_time(self.started_at)}",
+            f"- **Exchanges:** {len(self.exchanges)}",
             "",
         ]
 
-        for index, attempt in enumerate(self.attempts, start=1):
-            lines.append(f"## Attempt {index} — {attempt['label']}")
+        for exchange_index, exchange in enumerate(self.exchanges, start=1):
+            lines.append(f"## Exchange {exchange_index}")
             lines.append("")
-            lines.append(f"- **Endpoint:** `{attempt['url']}`")
-            lines.append(f"- **Model:** `{attempt['model']}`")
-            if attempt["status"] == 0:
-                lines.append("- **Status:** success")
-            else:
-                lines.append(
-                    f"- **Status:** error ({attempt['status']}): {attempt['error']}"
-                )
+            lines.append(f"- **Asked:** {self._format_time(exchange['started_at'])}")
             lines.append("")
-            lines.append("### Prompt sent to model")
+            lines.append("### Question")
             lines.append("")
-            for message_index, message in enumerate(
-                attempt["messages"], start=1
-            ):
-                lines.append(f"#### {message_index}. {message['role']}")
-                lines.append("")
-                lines.append(_code_block(message.get("content", "")))
-                lines.append("")
+            lines.append(_code_block(exchange["question"]))
+            lines.append("")
 
-            if attempt["status"] == 0:
-                lines.append("### Response")
+            if not exchange["attempts"]:
+                lines.append("_No model request was attempted._")
                 lines.append("")
-                response = attempt.get("response", "")
-                lines.append(_code_block(response) if response else "_no content_")
-            else:
-                lines.append("### Error")
+                continue
+
+            for attempt_index, attempt in enumerate(
+                exchange["attempts"], start=1
+            ):
+                lines.append(
+                    f"#### Attempt {attempt_index} — {attempt['label']}"
+                )
                 lines.append("")
-                lines.append(_code_block(attempt.get("error", "")))
-            lines.append("")
+                lines.append(f"- **Endpoint:** `{attempt['url']}`")
+                lines.append(f"- **Model:** `{attempt['model']}`")
+                if attempt["status"] == 0:
+                    lines.append("- **Status:** success")
+                else:
+                    lines.append(
+                        f"- **Status:** error ({attempt['status']}): {attempt['error']}"
+                    )
+                lines.append("")
+                lines.append("##### Prompt sent to model")
+                lines.append("")
+                for message_index, message in enumerate(
+                    attempt["messages"], start=1
+                ):
+                    lines.append(f"**{message_index}. {message['role']}**")
+                    lines.append("")
+                    lines.append(_code_block(message.get("content", "")))
+                    lines.append("")
+
+                if attempt["status"] == 0:
+                    lines.append("##### Response")
+                    lines.append("")
+                    response = attempt.get("response", "")
+                    lines.append(
+                        _code_block(response) if response else "_no content_"
+                    )
+                else:
+                    lines.append("##### Error")
+                    lines.append("")
+                    lines.append(_code_block(attempt.get("error", "")))
+                lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
 
     def save(self):
-        """Write the transcript to `logs/YYYY-MM-DD-HH-MM-SS.md`.
+        """Write/update the session log at `logs/YYYY-MM-DD-HH-MM-SS.md`.
 
-        Returns the `Path` written, or `None` when there was nothing to log or
-        the write failed (a warning is printed to stderr in the latter case).
-        Never raises for an I/O problem, so logging cannot break the CLI.
+        The filename is based on `started_at` (when the session began). The
+        first save chooses a unique path and later saves overwrite that same
+        path, so a REPL session keeps one file. Returns the `Path` written, or
+        `None` when no attempts have been recorded yet or the write failed (a
+        warning is printed to stderr in the latter case). Never raises for an
+        I/O problem, so logging cannot break the CLI.
         """
-        if not self.attempts:
+        if not any(exchange["attempts"] for exchange in self.exchanges):
             return None
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            # Local time: e.g. logs/2026-12-27-18-30-00.md. If two runs happen
-            # in the same second, add -2, -3, ... so nothing is overwritten.
-            base = self.started_at.strftime("%Y-%m-%d-%H-%M-%S")
-            path = LOGS_DIR / f"{base}.md"
-            counter = 2
-            while path.exists():
-                path = LOGS_DIR / f"{base}-{counter}.md"
-                counter += 1
-            path.write_text(self.format(), encoding="utf-8")
-            return path
+            if self.path is None:
+                # Local time: e.g. logs/2026-12-27-18-30-00.md. If another
+                # session already took this second, add -2, -3, ... so nothing
+                # is overwritten.
+                base = self.started_at.strftime("%Y-%m-%d-%H-%M-%S")
+                path = LOGS_DIR / f"{base}.md"
+                counter = 2
+                while path.exists():
+                    path = LOGS_DIR / f"{base}-{counter}.md"
+                    counter += 1
+                self.path = path
+            self.path.write_text(self.format(), encoding="utf-8")
+            return self.path
         except OSError as e:
             print(f"warning: could not write log file: {e}", file=sys.stderr)
             return None

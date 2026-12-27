@@ -6,7 +6,7 @@ It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python 
 
 The client library handles HTTP, JSON, and streaming, so the implementation stays short: configuration, question input, streamed output, and fallback logic.
 
-Every question that talks to a model also writes a human-friendly Markdown transcript to `logs/YYYY-MM-DD-HH-MM-SS.md` (see [Logs](#logs)).
+Every session that talks to a model also writes one human-friendly Markdown transcript to `logs/YYYY-MM-DD-HH-MM-SS.md` (see [Logs](#logs)).
 
 ## Requirements
 
@@ -68,7 +68,7 @@ ask> exit
 - `exit`, `quit`, or Ctrl-D leave the REPL.
 - Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer and returns to the prompt.
 - Every turn is independent: each `client.chat` call sends only the current question, so there is **no memory, history, or context** between questions.
-- Each question that reaches the model writes its own `logs/YYYY-MM-DD-HH-MM-SS.md` transcript (one log file per REPL turn, and one per one-shot invocation). See [Logs](#logs).
+- Each REPL session writes **one** `logs/YYYY-MM-DD-HH-MM-SS.md` file (named by session start time), with all questions from that session as `Exchange` sections in it. A one-shot invocation is its own session and also gets one file. See [Logs](#logs).
 - An empty line just shows the prompt again.
 - If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn.
 
@@ -111,15 +111,18 @@ Then `ask "Why is the sky blue?"` works from anywhere.
 
 ## Logs
 
-Each question that talks to a model writes one Markdown file under `logs/` in the project root, named by local start time:
+One session = one file under `logs/` in the project root:
+
+- **One-shot mode** (`uv run ask "..."` or piped stdin): one session, one question -> one file.
+- **Interactive REPL** (`uv run ask`): the whole run from startup until `exit`/Ctrl-D is one session -> **one file** containing every question asked as an `Exchange` section. The file is updated after each question, and its name is based on when the session started.
+
+The filename is the local session start time:
 
 ```text
 logs/2026-12-27-18-11-17.md
 ```
 
-The format is `YYYY-MM-DD-HH-MM-SS.md` (e.g. `logs/2026-12-27-18-11-25.md`). If two runs happen in the same second, `-2`, `-3`, ... is appended to the time so nothing is overwritten.
-
-In the REPL, every turn is an independent question, so each answered turn gets its own timestamped log file. A one-shot invocation gets one log file.
+The format is `YYYY-MM-DD-HH-MM-SS.md`. If two separate sessions start in the same second, `-2`, `-3`, ... is appended so nothing is overwritten.
 
 Each log is meant to be read top-to-bottom by a human:
 
@@ -127,61 +130,78 @@ Each log is meant to be read top-to-bottom by a human:
 # ask_ollama log
 
 - **Started:** 2026-12-27 18:11:25 IST
-- **Attempts:** 2
+- **Exchanges:** 2
 
-## Question
+## Exchange 1
+
+- **Asked:** 2026-12-27 18:11:30 IST
+
+### Question
 
 ```text
-Reply with exactly one word: logboth
+Reply with exactly one word: first
 ```
 
-## Attempt 1 — hosted
+#### Attempt 1 — hosted
 
 - **Endpoint:** `https://ollama.com/api/chat`
 - **Model:** `deepseek-v4.1-flash:1214`
-- **Status:** error (401): Unauthorized
-
-### Prompt sent to model
-
-#### 1. user
-
-```text
-Reply with exactly one word: logboth
-```
-
-### Error
-
-```text
-Unauthorized
-```
-
-## Attempt 2 — local Ollama
-
-- **Endpoint:** `http://localhost:11434/api/chat`
-- **Model:** `deepseek-v4.1-flash:cloud`
 - **Status:** success
 
-### Prompt sent to model
+##### Prompt sent to model
+
+**1. user**
+
+```text
+Reply with exactly one word: first
+```
+
+##### Response
+
+```text
+first
+```
+
+## Exchange 2
+
+- **Asked:** 2026-12-27 18:11:45 IST
+
+### Question
+
+```text
+Reply with exactly one word: second
+```
+
+#### Attempt 1 — hosted
+
+- **Status:** error (401): Unauthorized
 
 ...
 
-### Response
+#### Attempt 2 — local Ollama
+
+- **Status:** success
+
+...
+
+##### Response
 
 ```text
-logboth
+second
 ```
 ```
 
 Details:
 
-- A single successful hosted request gives one `Attempt` section: endpoint, model, status, the exact user message sent as prompt, and the streamed response text.
-- A rejected hosted key followed by the local fallback gives two `Attempt` sections in the same file: the 401 error first, then the successful local response. You can see exactly how the fallback worked.
-- Logs are written for every question where at least one model request was attempted, whether the final outcome is success or an error.
+- Each question in a session is an `## Exchange N` section; within it, each model call is a `#### Attempt N — label` section with endpoint, model, status, the exact prompt sent, and the response or error.
+- A rejected hosted key followed by the local fallback gives two attempts under that exchange: the 401 error first, then the successful local response. You can see exactly how the fallback worked.
+- A session log file is written/updated whenever a question makes at least one model request attempt, whether the outcome is success or an error. A session with no model attempts (for example, leaving the REPL immediately) writes no file.
+- The log path is chosen once per session, so later REPL turns overwrite the same file rather than creating new ones.
 - `logs/` is created on demand and is ignored by git (`.gitignore`).
 - The prompt/response content is stored verbatim, so logs can contain sensitive text; review or delete them as needed.
 - If the log cannot be written (for example a permission error), the CLI prints a warning to stderr and still returns the model's answer.
 
-The logging implementation lives in `src/ask_ollama/log.py` as a small `Transcript` class: `_Session.ask()` creates `Transcript(question)`, calls `record_attempt(...)` for each hosted/local attempt, and calls `save()`. Keep Markdown formatting and filename rules in `log.py` when changing the format.
+The logging implementation lives in `src/ask_ollama/log.py` as a `Transcript` class: `_Session` creates one `Transcript()` for the session, calls `begin_exchange(question)` for each question, `record_attempt(...)` for each hosted/local attempt, and `save()` to write/update the session file. Keep Markdown formatting and filename rules in `log.py` when changing the format.
 
 ## Configuration
 

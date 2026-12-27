@@ -19,8 +19,10 @@ signed-in local Ollama daemon running the same cloud model:
   - Fallback: local daemon at OLLAMA_HOST with `deepseek-v4.1-flash:cloud`
     (the local alias for the same cloud model), using the signed-in session.
 
-Every question that talks to a model writes its own human-friendly Markdown
-log to `logs/YYYY-MM-DD-HH-MM-SS.md` (including each REPL turn): the
+Every session that talks to a model writes one human-friendly Markdown log
+to `logs/YYYY-MM-DD-HH-MM-SS.md` (timestamped at session start): a one-shot
+invocation is one session with one question, and a REPL run appends every
+question as an Exchange section in the same file. The log includes the
 question, each prompt attempted (hosted first, then local fallback if
 needed), and the response or error. The logging implementation lives in
 `ask_ollama.log` (`Transcript` class), so this file only records attempts
@@ -267,18 +269,26 @@ class _Session:
         self._local_host = _local_endpoint()
         # Last hosted error, used to make the final failure message clearer.
         self._hosted_error = None
+        # One transcript for the whole session: one-shot invocation, or one
+        # REPL run from startup to exit. Every question is appended as an
+        # exchange in the same `logs/YYYY-MM-DD-HH-MM-SS.md` file.
+        self._transcript = Transcript()
 
     def ask(self, question):
-        """Ask one standalone question; stream the answer and write a log file.
+        """Ask one standalone question; stream the answer and update the log.
 
         Returns True when an answer was streamed successfully, False after
         printing an error to stderr. Each call is independent: no messages are
-        carried over from previous calls. Every call that makes at least one
-        model attempt writes its own `logs/YYYY-MM-DD-HH-MM-SS.md` transcript.
+        carried over from previous calls.
+
+        Logging is per session, not per call: each question starts a new
+        `Exchange` section in this session's single transcript, which is
+        written to `logs/YYYY-MM-DD-HH-MM-SS.md` (timestamped at session start)
+        and updated after each question.
         """
-        # One transcript per question, so each REPL turn gets its own
-        # timestamped log file under logs/.
-        log = Transcript(question)
+        # Append this question as a new exchange in the session transcript.
+        log = self._transcript
+        log.begin_exchange(question)
 
         # --- Preferred path: direct hosted API on ollama.com ----------------
         if not self._use_local:
