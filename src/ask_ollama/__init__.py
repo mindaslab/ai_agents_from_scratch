@@ -13,6 +13,15 @@ follow-up questions like "and why?" can use earlier turns as context. The
 history lives only in memory for that run: one-shot invocations start fresh,
 and `/reset` clears the REPL history during a session.
 
+Shell access: the agent can call one tool, `run_shell`, exposed to the model
+through Ollama's tool calling. When the model replies with a tool call instead
+of an answer, the CLI runs the requested command locally with subprocess,
+shows the command and a short output preview on stderr, appends the result as
+a `role: "tool"` message, and asks the model again. This repeats until the
+model answers without a tool call (bounded by `MAX_TOOL_ROUNDS`). Commands run
+with your user permissions in the current working directory; see the README's
+"Shell access" guide for the full walkthrough and safety notes.
+
 Requests go to ollama.com, either directly with an API key or through a
 signed-in local Ollama daemon running the same cloud model:
 
@@ -62,6 +71,15 @@ REPL_EXIT_WORDS = {"exit", "quit"}
 # They use a leading slash so a normal question about "resetting" is not
 # mistaken for a command.
 REPL_RESET_WORDS = {"/reset", "/clear"}
+
+# --- Shell tool configuration ----------------------------------------------
+# The agent has one tool, run_shell, which executes a command through the
+# system shell. These bounds keep a hung or chatty command from stalling or
+# flooding the agent loop (and keep the prompt/response size manageable).
+SHELL_TIMEOUT = 30          # seconds a single shell command may run
+MAX_OUTPUT_CHARS = 8000     # cap on tool output sent back to the model
+MAX_TRACE_CHARS = 2000      # cap on tool output echoed to stderr for the user
+MAX_TOOL_ROUNDS = 8         # max model->tool->model iterations per question
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +136,97 @@ def _load_dotenv():
 
 
 # ---------------------------------------------------------------------------
+# Shell tool (the agent's only tool)
+# ---------------------------------------------------------------------------
+#
+# How tool calling works with the ollama client, in brief:
+#
+#   1. We attach `tools=[run_shell]` to `client.chat(...)`. The client inspects
+#      the function's signature and Google-style docstring and converts them
+#      into a JSON-schema tool definition for the model.
+#   2. Instead of a normal answer, the model may respond with `tool_calls`: a
+#      list of calls shaped like {"function": {"name": "run_shell",
+#      "arguments": {"command": "ls -la"}}}.
+#   3. We execute each requested call locally with `subprocess`, then append a
+#      message with role "tool" (tool_name + output) to the conversation.
+#   4. We call the model again with the extended messages. It can ask for more
+#      tools or produce the final answer; the loop is bounded.
+#
+# `run_shell` is an ordinary Python function. Passing it as a tool does NOT let
+# the model execute anything by itself: our loop is the only place a command is
+# actually run, which is where the timeout and output limits are enforced.
+
+
+def _format_shell_result(exit_status, stdout, stderr):
+    """Turn an exit status and captured streams into one bounded text result."""
+    parts = [f"exit_code: {exit_status}"]
+    if stdout.strip():
+        parts.append("stdout:\n" + stdout.rstrip())
+    if stderr.strip():
+        parts.append("stderr:\n" + stderr.rstrip())
+    result = "\n".join(parts)
+    if len(result) > MAX_OUTPUT_CHARS:
+        result = (
+            result[:MAX_OUTPUT_CHARS]
+            + f"\n... [truncated at {MAX_OUTPUT_CHARS} chars]"
+        )
+    return result
+
+
+def run_shell(command: str) -> str:
+    """Run a shell command in the current working directory and return its output.
+
+    Args:
+      command: The POSIX shell command to execute.
+
+    Returns:
+      The exit code, stdout, and stderr from the command as text.
+    """
+    try:
+        completed = subprocess.run(
+            command,
+            shell=True,  # run via the system shell, so pipes/redirects work
+            cwd=None,  # inherit this CLI's current working directory
+            stdin=subprocess.DEVNULL,  # never wait for interactive input
+            stdout=subprocess.PIPE,  # capture output to return to the model
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=SHELL_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as e:
+        # Partial output may be bytes even with text=True, so normalize it.
+        stdout = e.stdout or ""
+        stderr = e.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode(errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        return _format_shell_result(
+            f"timed out after {SHELL_TIMEOUT}s", stdout, stderr
+        )
+    except OSError as e:
+        return f"exit_code: error\ncould not start shell: {e}"
+    return _format_shell_result(
+        completed.returncode, completed.stdout, completed.stderr
+    )
+
+
+def _show_tool_activity(command, result):
+    """Echo the command and a short result preview to stderr.
+
+    Showing every command makes the agent's shell access auditable. The trace
+    goes to stderr so stdout carries only the model's final answer (and pipes
+    like `uv run ask ... | head` stay clean).
+    """
+    print(f"$ {command}", file=sys.stderr)
+    preview = result
+    if len(preview) > MAX_TRACE_CHARS:
+        preview = preview[:MAX_TRACE_CHARS] + "\n... [truncated]"
+    if preview:
+        print(preview, file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Clients and requests
 # ---------------------------------------------------------------------------
 
@@ -136,38 +245,134 @@ def _hosted_client(api_key):
     )
 
 
-def _ask(client, model, messages):
-    """Send `messages` to `model` and stream the answer to stdout.
-
-    `messages` is the full conversation payload: a list of
-    `{"role": "user" | "assistant", "content": "..."}` dicts, containing any
-    earlier turns plus the current question. Including earlier turns is what
-    gives the chat its memory.
-
-    `client.chat(..., stream=True)` returns an iterator of `ChatResponse`
-    chunks, each carrying a piece of `message.content`. We print each non-empty
-    piece as it arrives and flush immediately so the answer appears live, while
-    also collecting the pieces so the caller can store the complete answer in
-    the conversation history. Returns the full answer as a string.
-    """
-    parts = []
+def _silence_stdout():
+    """Point stdout at /dev/null after a broken pipe (e.g. `... | head`)."""
     try:
-        for chunk in client.chat(model=model, messages=messages, stream=True):
-            content = chunk.message.content
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except OSError:
+        pass
+
+
+def _stream_turn(client, model, messages, tools=None):
+    """Stream one assistant turn; return `(content, tool_calls, thinking)`.
+
+    `client.chat(..., stream=True, tools=...)` yields ChatResponse chunks.
+    Content chunks are printed and flushed immediately so text appears live;
+    thinking is collected silently; tool calls may arrive across chunks, so
+    every chunk's calls are accumulated. The caller decides whether to execute
+    the calls and loop, or treat `content` as the final answer.
+
+    `messages` is not mutated here; `_ask` appends the assistant message and
+    tool results between rounds.
+    """
+    content_parts = []
+    thinking_parts = []
+    tool_calls = []
+    for chunk in client.chat(
+        model=model,
+        messages=messages,
+        tools=tools,
+        stream=True,
+    ):
+        message = chunk.message
+        if message.content:
+            content_parts.append(message.content)
+            print(message.content, end="", flush=True)
+        if message.thinking:
+            thinking_parts.append(message.thinking)
+        if message.tool_calls:
+            tool_calls.extend(message.tool_calls)
+    return "".join(content_parts), tool_calls, "".join(thinking_parts)
+
+
+def _ask(client, model, messages):
+    """Run the agent loop for `messages`; stream and return the final answer.
+
+    `messages` is the working payload: earlier user/assistant turns plus the
+    new question. During the loop this function appends intermediate assistant
+    messages (carrying tool_calls) and `role: "tool"` results to this working
+    list; the caller's stored conversation history is separate and receives
+    only the final user question and final assistant answer.
+
+    Each iteration asks the model with the `run_shell` tool attached. If the
+    model replies with tool calls, we run those commands, append their outputs
+    as `role: "tool"` messages, and call the model again. When the model
+    responds without tool calls, its content is the final answer. After
+    MAX_TOOL_ROUNDS tool rounds the loop makes one last tools-free request so
+    the model must answer. Returns the final answer text.
+    """
+    try:
+        for _ in range(MAX_TOOL_ROUNDS):
+            content, tool_calls, thinking = _stream_turn(
+                client, model, messages, tools=[run_shell]
+            )
             if content:
-                parts.append(content)
-                print(content, end="", flush=True)
-        print()  # Finish the streamed answer with a newline.
+                print()  # Finish any text streamed during this turn.
+
+            if not tool_calls:
+                # No tool requested: this is the final answer.
+                return content
+
+            # The assistant message must include the tool_calls so the model
+            # can match each following role:"tool" result to the call that
+            # requested it. (The ollama client validates these dicts back into
+            # Message objects when the next request is sent.)
+            assistant_message = {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": tool_calls,
+            }
+            if thinking:
+                assistant_message["thinking"] = thinking
+            messages.append(assistant_message)
+
+            # Execute every requested call in order and append its result as a
+            # "tool" message. Only `run_shell` exists; unknown names get an
+            # explanatory error so the model can recover on the next round.
+            for call in tool_calls:
+                name = call.function.name
+                arguments = call.function.arguments or {}
+                if name != "run_shell":
+                    result = f"error: unknown tool '{name}'"
+                    print(
+                        f"[tool] unknown tool requested: {name}", file=sys.stderr
+                    )
+                else:
+                    command = (
+                        str(arguments.get("command", ""))
+                        if hasattr(arguments, "get")
+                        else ""
+                    )
+                    if not command.strip():
+                        result = "error: run_shell requires a non-empty 'command'"
+                        print(
+                            "[tool] run_shell called without a command",
+                            file=sys.stderr,
+                        )
+                    else:
+                        # The one place shell access really happens:
+                        # execute, show the trace, and hand the result back.
+                        result = run_shell(command)
+                        _show_tool_activity(command, result)
+                messages.append(
+                    {"role": "tool", "tool_name": name, "content": result}
+                )
+
+        # Safety valve: the model kept requesting tools past MAX_TOOL_ROUNDS.
+        # Make one last request with no tools so it must produce text.
+        print(
+            f"note: reached {MAX_TOOL_ROUNDS} tool rounds; asking for a final "
+            "answer without tools",
+            file=sys.stderr,
+        )
+        content, _, _ = _stream_turn(client, model, messages, tools=None)
+        if content:
+            print()
+        return content
     except BrokenPipeError:
-        # The reader closed stdout early (for example `... | head`). Redirect
-        # stdout to /dev/null so Python does not print an "Exception ignored"
-        # warning while flushing at interpreter shutdown.
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-        except OSError:
-            pass
-    return "".join(parts)
+        _silence_stdout()
+        return ""
 
 
 # ---------------------------------------------------------------------------
