@@ -8,6 +8,8 @@ It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python 
 
 The client library handles HTTP, JSON, streaming, and tool-schema conversion, so the implementation stays compact: configuration, question input, streamed output, memory, the shell tool loop, and fallback logic.
 
+Every session that talks to a model also writes one human-friendly Markdown transcript to `logs/YYYY-MM-DD-HH-MM-SS.md` (see [Logs](#logs)).
+
 ## Requirements
 
 - [`uv`](https://docs.astral.sh/uv/) (any recent version)
@@ -74,6 +76,7 @@ ask> exit
 - Type a question and press Enter; the answer streams to the terminal and the `ask> ` prompt appears again.
 - **Shell access**: when the model calls the `run_shell` tool, the command and a result preview are printed to stderr (prefixed with `$`) while the final answer stays on stdout. See [Shell access (learner's guide)](#shell-access-learners-guide).
 - **Memory**: each question is sent together with the whole conversation so far (previous user messages and assistant answers), so follow-ups like "and why?" have context. See [Conversation memory](#conversation-memory).
+- **Logs**: each REPL session writes **one** `logs/YYYY-MM-DD-HH-MM-SS.md` file (named by session start time) with all questions as `Exchange` sections. Each attempt logs every model round: the full prompt, tool calls, executed shell outputs, and final answer. See [Logs](#logs).
 - `/reset` or `/clear` forgets the conversation and starts a fresh one; you stay in the REPL.
 - `exit`, `quit`, or Ctrl-D leave the REPL.
 - Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer (it is not added to memory) and returns to the prompt.
@@ -143,6 +146,137 @@ OLLAMA_API_KEY=your_key_here
 # Local fallback daemon
 OLLAMA_HOST=http://localhost:11434
 ```
+
+## Logs
+
+One session = one file under `logs/` in the project root:
+
+- **One-shot mode** (`uv run ask "..."` or piped stdin): one session, one question -> one file.
+- **Interactive REPL** (`uv run ask`): the whole run from startup until `exit`/Ctrl-D is one session -> **one file** containing every question asked as an `Exchange` section. The file is updated after each question, and its name is based on when the session started.
+
+The filename is the local session start time:
+
+```text
+logs/2026-12-27-18-50-00.md
+```
+
+The format is `YYYY-MM-DD-HH-MM-SS.md`. If two separate sessions start in the same second, `-2`, `-3`, ... is appended so nothing is overwritten.
+
+For a tool-using question, each model call is a `Round` inside the attempt. This shows the full agent loop for a human reader:
+
+```markdown
+# ask_ollama log
+
+- **Started:** 2026-12-27 18:50:00 IST
+- **Exchanges:** 2
+
+## Exchange 1
+
+- **Asked:** 2026-12-27 18:50:05 IST
+
+### Question
+
+```text
+Use the shell tool to count the lines in README.md and tell me the number.
+```
+
+#### Attempt 1 — hosted
+
+- **Endpoint:** `https://ollama.com/api/chat`
+- **Model:** `deepseek-v4.1-flash:1214`
+- **Status:** success
+
+##### Round 1
+
+**Prompt sent to model**
+
+**1. user**
+
+```text
+Use the shell tool to count the lines in README.md and tell me the number.
+```
+
+*Tool calls:*
+
+1. `run_shell`
+
+   ```json
+   {
+     "command": "wc -l README.md"
+   }
+   ```
+
+*Tool results:*
+
+1. `run_shell`
+
+   Arguments:
+
+   ```json
+   {
+     "command": "wc -l README.md"
+   }
+   ```
+
+   Result:
+
+   ```text
+   exit_code: 0
+   stdout:
+        562 README.md
+   ```
+
+##### Round 2
+
+**Prompt sent to model**
+
+**1. user**
+
+```text
+Use the shell tool to count the lines in README.md and tell me the number.
+```
+
+**2. assistant**
+
+*Tool calls:*
+
+1. `run_shell`
+
+   ```json
+   {
+     "command": "wc -l README.md"
+   }
+   ```
+
+**3. tool (run_shell)**
+
+```text
+exit_code: 0
+stdout:
+     562 README.md
+```
+
+**Final answer**
+
+```text
+README.md has 562 lines.
+```
+```
+
+Details:
+
+- Each question in a session is an `## Exchange N` section; each backend attempt is `#### Attempt N — label`; each model call in the agent loop is `##### Round N`.
+- **Prompt in logs**: `**Prompt sent to model**` lists every message actually sent: the system message when present, prior conversation history, the current user question, intermediate assistant tool-call messages, and `role: tool` results. This shows exactly what the model saw at each round.
+- **Tool activity in logs**: model-requested tool calls and the executed results (`exit_code`, `stdout`, `stderr` truncated to `MAX_OUTPUT_CHARS`) are recorded in the log, in addition to the `$ command` trace shown on stderr. A safety-valve request after `MAX_TOOL_ROUNDS` is shown as `##### Round N — tools disabled`.
+- A rejected hosted key followed by the local fallback gives two attempts under that exchange: the 401 error first, then the successful local trace.
+- **Memory in logs**: follow-up REPL questions log the earlier user/assistant turns as prompt messages. `/reset` clears in-memory history but does not start a new log file.
+- A session log file is written/updated whenever a question makes at least one model request attempt, whether the outcome is success or an error. A session with no attempts (for example, leaving the REPL immediately) writes no file.
+- The log path is chosen once per session, so later REPL turns overwrite the same file rather than creating new ones.
+- `logs/` is created on demand and is ignored by git (`.gitignore`).
+- The prompt/response/tool content is stored verbatim, so logs can contain sensitive text; review or delete them as needed.
+- If the log cannot be written (for example a permission error), the CLI prints a warning to stderr and still returns the model's answer.
+
+The logging implementation lives in `src/ask_ollama/log.py` as a `Transcript` class: `_Session` creates one `Transcript()` per session, calls `begin_exchange(question)` for each question, `record_attempt(..., messages=..., rounds=...)` for each hosted/local attempt, and `save()` to write/update the session file. `_ask` appends a round record to its `trace` list for every model call. Keep Markdown formatting and filename rules in `log.py` when changing the format.
 
 ## Shell access (learner's guide)
 
@@ -330,6 +464,7 @@ stdout:
 ```
 
 - The `$ ...` line is the exact command executed, followed by a preview of its exit code and output.
+- The same tool calls, results, and rounded prompts are also saved to the Markdown session log under `logs/` (see [Logs](#logs)); stderr is the live trace, while the log is the durable record.
 - To hide the trace: `2>/dev/null`. To merge it with the answer: `2>&1`.
 - You can call the tool function directly to experiment: `uv run python -c "from ask_ollama import run_shell; print(run_shell('echo hi; exit 3'))"`.
 
@@ -522,12 +657,14 @@ start/
 ├── .env                 # Your local config (ignored by git)
 ├── .env.example         # Template for .env
 ├── .gitignore
+├── logs/                # Markdown session transcripts (created on demand, ignored by git)
 ├── pyproject.toml       # uv project, dependency on ollama, scripts (ask, ask_ollama)
 ├── README.md
 ├── uv.lock              # Locked dependency versions
 └── src/
     └── ask_ollama/
-        └── __init__.py  # CLI: memory, shell tool loop, fallback
+        ├── __init__.py  # CLI: memory, shell tool loop, fallback
+        └── log.py       # Transcript class and Markdown log formatting
 ```
 
 ## Development
@@ -550,13 +687,14 @@ uv add ollama
 uv lock --upgrade-package ollama
 ```
 
-To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. Shell-tool limits live in `SHELL_TIMEOUT`, `MAX_OUTPUT_CHARS`, `MAX_TRACE_CHARS`, and `MAX_TOOL_ROUNDS`; the tool itself is `run_shell()` and the agent loop is `_ask()` / `_stream_turn()`.
+To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. Shell-tool limits live in `SHELL_TIMEOUT`, `MAX_OUTPUT_CHARS`, `MAX_TRACE_CHARS`, and `MAX_TOOL_ROUNDS`; the tool itself is `run_shell()` and the agent loop is `_ask()` / `_stream_turn()`. Log files are written under `LOGS_DIR` in `src/ask_ollama/log.py` (`logs/` in the project root); inspect them with `ls -t logs/` and `cat logs/<file>.md`.
 
 ## Limitations
 
 - **Shell access is powerful and unsandboxed**: commands run with your user permissions in the current directory, with no allowlist or confirmation prompt. See [Step 6: safety and limitations](#step-6-safety-and-limitations-read-this).
 - Shell commands have a 30-second timeout and capped output, and the agent loop stops after `MAX_TOOL_ROUNDS` tool rounds, after which it asks once more for a tools-free answer.
-- Conversation memory is in-process only: it lasts for one REPL session and is never saved to disk. One-shot calls and separate invocations have no memory of earlier runs.
+- Conversation memory is in-process only: it lasts for one REPL session and is never saved to disk for reuse by later sessions. One-shot calls and separate invocations have no memory of earlier runs. (Log files store prompts/responses for review, but are not loaded back as context.)
 - Memory is unbounded within a session: the full conversation is sent on every turn (no automatic trimming or summarization); use `/reset` or restart to clear it.
+- Logs are local Markdown files with no rotation or cleanup; they contain full prompts, conversation history, tool commands/results, and responses, so delete `logs/` when you no longer need them.
 - Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.
 - No tool calling beyond the `run_shell` tool, no vision, and no other capabilities are exposed — it sends text messages, optionally runs shell commands, and prints the answer.
