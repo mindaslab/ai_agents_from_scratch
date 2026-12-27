@@ -1,0 +1,11 @@
+Nimbus Vacuum
+- Type: robot vacuum
+- Price: 24,999 INR
+- Battery life: 120 minutes
+- Warranty: 2 years
+
+Orbit Mower
+- Type: robotic lawn mower
+- Price: 49,999 INR
+- Battery life: 90 minutes
+- Warranty: 3 years

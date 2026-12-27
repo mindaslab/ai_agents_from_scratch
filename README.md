@@ -2,14 +2,17 @@
 
 A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal. It can answer a single question from the command line or run as an interactive REPL (`uv run ask`) that remembers the conversation so far, so follow-up questions can build on earlier turns.
 
+Answers are **strictly grounded in the text files in the `files/` folder**: every request includes those files in a system prompt and tells the model to answer only from them, and to reply `I don't know based on the provided files.` when they do not contain the answer. If the folder has no `.txt` files, the tool refuses to ask anything.
+
 It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python client library and talks directly to the hosted API at `https://ollama.com` using the model `deepseek-v4.1-flash:1214`. If no valid API key is available, it falls back to a locally installed Ollama daemon that is signed in to ollama.com and runs the same cloud model as `deepseek-v4.1-flash:cloud`. Either way, inference happens on ollama.com, not on your machine.
 
-The client library handles HTTP, JSON, and streaming, so the implementation stays short: configuration, question input, streamed output, and fallback logic.
+The client library handles HTTP, JSON, and streaming, so the implementation stays short: configuration, grounding files, question input, streamed output, memory, and fallback logic.
 
 ## Requirements
 
 - [`uv`](https://docs.astral.sh/uv/) (any recent version)
 - Python 3.10 or newer (uv can supply it if needed)
+- At least one `.txt` file in the `files/` folder (three sample files are included)
 - Network access on first run so uv can install the `ollama` Python package and its dependencies
 - One of:
   - An Ollama API key from <https://ollama.com/settings/keys>, **or**
@@ -34,7 +37,7 @@ The client library handles HTTP, JSON, and streaming, so the implementation stay
 3. Run it:
 
    ```sh
-   uv run ask "Why is the sky blue?"
+   uv run ask "Who is the CEO of Acme Robotics?"
    ```
 
 On first use, `uv` creates the virtual environment, installs the project's dependencies (the `ollama` client and its transitive packages), registers the two console entry points (`ask` and `ask_ollama`), and runs the command.
@@ -42,10 +45,12 @@ On first use, `uv` creates the virtual environment, installs the project's depen
 ## Usage
 
 ```sh
-uv run ask "Why is the sky blue?"    # one-shot answer
-uv run ask_ollama "Why is the sky blue?"
-uv run ask                           # interactive REPL
+uv run ask "Who is the CEO of Acme Robotics?"    # one-shot answer
+uv run ask_ollama "What is the price of the Orbit Mower?"
+uv run ask                                        # interactive REPL
 ```
+
+Questions that cannot be answered from the files get the fixed reply `I don't know based on the provided files.`
 
 Both names point to the same `main` function in `src/ask_ollama/__init__.py`.
 
@@ -56,47 +61,50 @@ Run with no arguments in a terminal to get a prompt:
 ```text
 $ uv run ask
 ask_ollama — deepseek-v4.1-flash:1214 via ollama.com
-Follow-up questions include the conversation so far. Type '/reset' to clear history, 'exit' or Ctrl-D to quit.
-ask> My favorite number is 17. Reply with only: OK
-OK
-ask> What is my favorite number? Reply with only the number.
-17
+Answers come strictly from 3 file(s) in the files/ folder. Follow-up questions include the conversation so far. Type '/reset' to clear history, 'exit' or Ctrl-D to quit.
+ask> Who is the CEO of Acme Robotics?
+Asha Rao is the CEO of Acme Robotics (company.txt).
+ask> Where is the company headquartered?
+Acme Robotics is headquartered in Pune, India (company.txt).
+ask> What is the capital of France?
+I don't know based on the provided files.
 ask> /reset
 History cleared.
 ask> exit
 ```
 
 - Type a question and press Enter; the answer streams to the terminal and the `ask> ` prompt appears again.
+- **Strict grounding**: answers come only from the `.txt` files in `files/`; off-topic questions get the fixed no-answer reply. See [Knowledge files](#knowledge-files-strict-grounding).
 - **Memory**: each question is sent together with the whole conversation so far (previous user messages and assistant answers), so follow-ups like "and why?" have context. See [Conversation memory](#conversation-memory).
 - `/reset` or `/clear` forgets the conversation and starts a fresh one; you stay in the REPL.
 - `exit`, `quit`, or Ctrl-D leave the REPL.
 - Ctrl-C at the prompt leaves the REPL; Ctrl-C while an answer is streaming cancels only that answer (it is not added to memory) and returns to the prompt.
 - An empty line just shows the prompt again.
-- If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn; the conversation history is preserved across that switch.
+- If the hosted key is missing or rejected, the session stays on the signed-in local Ollama fallback for the rest of the REPL instead of retrying the bad key on every turn; the conversation history and grounding files are preserved across that switch.
 
 ### Ways to pass the question
 
 ```sh
 # Single quoted argument
-uv run ask "Explain Rayleigh scattering in two sentences."
+uv run ask "What is the price of the Nimbus Vacuum?"
 
 # Multiple unquoted arguments are joined with spaces
-uv run ask Explain Rayleigh scattering briefly
+uv run ask Who is the CEO of Acme Robotics
 
 # Read the question from stdin
-echo "Summarize this: Ollama runs large language models." | uv run ask
+echo "How many days do I have to return an item?" | uv run ask
 
 # No arguments in a terminal starts the interactive REPL
 uv run ask
 
 # Stream and truncate long output
-uv run ask "Write a short poem about the sky" | head -c 200
+uv run ask "What is the warranty on the Orbit Mower?" | head -c 200
 ```
 
 ### From another directory
 
 ```sh
-uv run --project /Users/mindaslab/code/learning_agents/start ask "Why is the sky blue?"
+uv run --project /Users/mindaslab/code/learning_agents/start ask "Who is the CEO of Acme Robotics?"
 ```
 
 ### Optional shell shortcut
@@ -107,9 +115,9 @@ To drop `uv run` entirely, add a shell function:
 ask() { uv run --project /Users/mindaslab/code/learning_agents/start ask "$@"; }
 ```
 
-Then `ask "Why is the sky blue?"` works from anywhere.
+Then `ask "Who is the CEO of Acme Robotics?"` works from anywhere.
 
-> Note: `uv run "Why is the sky blue?"` (with no command name) is not possible. `uv run` always treats its first non-option argument as an executable or script name, so it would look for a program literally named `Why is the sky blue?`.
+> Note: `uv run "Who is the CEO of Acme Robotics?"` (with no command name) is not possible. `uv run` always treats its first non-option argument as an executable or script name, so it would look for a program literally named `Who is the CEO of Acme Robotics?`.
 
 ## Configuration
 
@@ -138,22 +146,85 @@ OLLAMA_API_KEY=your_key_here
 OLLAMA_HOST=http://localhost:11434
 ```
 
+## Knowledge files (strict grounding)
+
+The `files/` folder is the tool's **only** knowledge source. Three sample text files are included:
+
+- `files/company.txt` — company facts (name, founding year, headquarters, CEO, support contact)
+- `files/products.txt` — Nimbus Vacuum and Orbit Mower specs and prices
+- `files/policies.txt` — returns, refunds, shipping, and repair rules
+
+Edit, replace, or add your own `.txt` files to change what the assistant knows.
+
+### Which files are loaded
+
+- The tool uses `files/` in the current working directory if it exists; otherwise it falls back to the project-root `files/` folder. That lets you point it at a different knowledge base by running from another directory that has its own `files/`.
+- Only regular `*.txt` files **directly inside** the folder are loaded, sorted by filename. Other extensions and subdirectories are ignored, and unreadable files are skipped.
+- Files are loaded once at startup (per process) and placed in the system prompt. Edits made while a REPL is running are not picked up until you restart it.
+- If `files/` is missing or contains no `.txt` files, the tool prints `error: no .txt files found in ...` and exits with code 1 **without calling the model**.
+
+### The grounding prompt
+
+Every request starts with a system message built from `SYSTEM_PROMPT_HEADER` plus the contents of each file:
+
+```text
+You are a strict question-answering assistant.
+Rules:
+- Answer ONLY using facts contained in the FILES section below.
+- Do not use outside knowledge, guesses, or assumptions.
+- If the files do not contain the answer, reply exactly: "I don't know based on the provided files."
+- Answer concisely and mention the file name when helpful.
+
+FILES:
+===== FILE: company.txt =====
+Company: Acme Robotics
+...
+===== FILE: policies.txt =====
+...
+===== FILE: products.txt =====
+...
+```
+
+So the `messages` list sent for a question looks like:
+
+```json
+[
+  {"role": "system", "content": "You are a strict ... FILES: ..."},
+  {"role": "user", "content": "Who is the CEO of Acme Robotics?"}
+]
+```
+
+In the REPL, previous user/assistant turns are inserted between the system message and the new question (see [Conversation memory](#conversation-memory)). The system message is rebuilt into every request and is not stored in the conversation history.
+
+### Example questions
+
+| Question | Expected answer |
+| -------- | --------------- |
+| Who is the CEO of Acme Robotics? | Asha Rao (from `company.txt`) |
+| What is the price of the Nimbus Vacuum? | 24,999 INR (from `products.txt`) |
+| How many days do I have to return an item? | 30 days (from `policies.txt`) |
+| What is the capital of France? | `I don't know based on the provided files.` |
+
+> Grounding is enforced by the prompt, not by a hard retrieval filter: the model is instructed to use only the files and to refuse otherwise, but it is still a language model. Verify critical answers against the source files when it matters.
+
 ## How it works
 
 ```mermaid
 flowchart TD
-    A[uv run ask question] --> B[Load .env]
-    B --> C{OLLAMA_API_KEY set?}
-    C -- Yes --> D[Client.chat on https://ollama.com]
+    A[uv run ask question] --> B[Load .env and files/*.txt]
+    B --> B2{Any .txt files?}
+    B2 -- No --> K[Print error on stderr, exit 1]
+    B2 -- Yes --> C{OLLAMA_API_KEY set?}
+    C -- Yes --> D[Client.chat on ollama.com with files]
     C -- No --> G[Use local Ollama fallback]
     D --> E{Success?}
     E -- Yes --> F[Stream answer to stdout]
     E -- 401 or 403 --> G
     E -- Other error --> H[Print error on stderr, exit 1]
     G --> I{Local server reachable?}
-    I -- Yes --> N[Client.chat on localhost:11434]
+    I -- Yes --> N[Client.chat on localhost with files]
     I -- No --> J{Local host and ollama CLI available?}
-    J -- No --> K[Print error on stderr, exit 1]
+    J -- No --> K
     J -- Yes --> L[Start ollama serve and wait up to 10s]
     L --> N
     N --> O{Success?}
@@ -181,12 +252,12 @@ response = client.chat(
 print(response.message.content)
 ```
 
-This project uses `stream=True` so the answer appears progressively as it is generated:
+This project uses `stream=True` so the answer appears progressively as it is generated, and prepends the grounding system message to `messages`:
 
 ```python
 for chunk in client.chat(
     model=model,
-    messages=[{"role": "user", "content": question}],
+    messages=messages,  # [system prompt with files, ...history, new question]
     stream=True,
 ):
     print(chunk.message.content, end="", flush=True)
@@ -201,7 +272,10 @@ Content-Type: application/json
 
 {
   "model": "deepseek-v4.1-flash:1214",
-  "messages": [{"role": "user", "content": "Why is the sky blue?"}],
+  "messages": [
+    {"role": "system", "content": "You are a strict ... FILES: ..."},
+    {"role": "user", "content": "Who is the CEO of Acme Robotics?"}
+  ],
   "stream": true
 }
 ```
@@ -210,17 +284,17 @@ The library parses the newline-delimited JSON response into `ChatResponse` objec
 
 ### Conversation memory
 
-In the REPL, `_Session` keeps an in-memory list of messages:
+In the REPL, `_Session` keeps an in-memory list of previous turns:
 
 ```python
 [
-    {"role": "user", "content": "My favorite number is 17."},
-    {"role": "assistant", "content": "OK"},
-    {"role": "user", "content": "What is my favorite number?"},
+    {"role": "user", "content": "Who is the CEO of Acme Robotics?"},
+    {"role": "assistant", "content": "Asha Rao is the CEO of Acme Robotics (company.txt)."},
+    {"role": "user", "content": "Where is the company headquartered?"},
 ]
 ```
 
-On each turn the complete list (all past turns plus the new question) is passed as `messages` to `client.chat`, so the model can use earlier turns as context. After a successful answer, both the user message and the assistant's full answer are appended to the history. A failed or Ctrl-C-interrupted request is not added to memory.
+On each turn the grounding system message is placed first, then all past turns, then the new question, and that complete list is passed as `messages` to `client.chat`. So the model can use earlier turns as context while still being restricted to the files. After a successful answer, both the user message and the assistant's full answer are appended to the history. A failed or Ctrl-C-interrupted request is not added to memory.
 
 Memory details:
 
@@ -245,7 +319,7 @@ The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model n
 - If the hosted API returns `401 Unauthorized` or `403 Forbidden` → print a note to stderr and use the local fallback.
 - Any other hosted error (unknown model, network outage, etc.) is reported and the tool exits with code 1 instead of silently trying the fallback.
 - The backend choice is remembered for the lifetime of the run (`_Session`), so in the REPL a rejected key causes only one warning on the first question, then the remaining turns go straight to the local fallback.
-- The conversation history is preserved when the fallback happens (the same `messages` list is sent to the local cloud model).
+- The conversation history and grounding prompt are preserved when the fallback happens (the same `messages` list is sent to the local cloud model).
 - If the local server is not reachable, `OLLAMA_HOST` points at localhost, and the `ollama` binary exists, the tool starts `ollama serve` detached, waits up to ~10 seconds, and retries.
 
 ### Exit codes
@@ -253,7 +327,7 @@ The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model n
 | Code | Meaning                                       |
 | ---- | --------------------------------------------- |
 | `0`  | Answer streamed successfully (or clean REPL exit) |
-| `1`  | Request, authentication, or server error      |
+| `1`  | Request, authentication, server error, or no `.txt` files found |
 | `2`  | No question given on piped stdin (usage error) |
 
 ## Troubleshooting
@@ -268,6 +342,14 @@ Neither path worked. Either:
 
 - Set a valid `OLLAMA_API_KEY` in `.env`, or
 - Install/start Ollama and sign in with `ollama signin` (or the Ollama desktop app).
+
+### `error: no .txt files found in ...`
+
+The `files/` folder is missing or has no `.txt` files directly inside it. Add at least one text file (the three sample files in the project are a good starting point). The tool exits with code 1 without asking the model, because strict grounding leaves nothing to answer from.
+
+### Edited a file in `files/` but answers did not change
+
+Files are loaded once when the process starts. Restart the REPL/command after editing, adding, or removing files.
 
 ### `error: Failed to connect to Ollama...`
 
@@ -292,9 +374,13 @@ start/
 ├── .env                 # Your local config (ignored by git)
 ├── .env.example         # Template for .env
 ├── .gitignore
-├── pyproject.toml       # uv project, dependency on ollama, scripts (ask, ask_ollama)
 ├── README.md
+├── pyproject.toml       # uv project, dependency on ollama, scripts (ask, ask_ollama)
 ├── uv.lock              # Locked dependency versions
+├── files/               # Strict grounding knowledge base (all *.txt are loaded)
+│   ├── company.txt
+│   ├── policies.txt
+│   └── products.txt
 └── src/
     └── ask_ollama/
         └── __init__.py  # CLI implementation using ollama.Client
@@ -307,7 +393,7 @@ start/
 uv sync
 
 # Run from a checkout
-uv run ask "hello"
+uv run ask "Who is the CEO of Acme Robotics?"
 
 # Verify the module compiles cleanly
 uv run python -m compileall -q src
@@ -317,10 +403,12 @@ uv add ollama
 uv lock --upgrade-package ollama
 ```
 
-To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`.
+To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. To change what the assistant knows, edit or add `.txt` files in `files/`; to change the grounding rules or the no-answer reply, edit `SYSTEM_PROMPT_HEADER` / `NO_ANSWER_TEXT`.
 
 ## Limitations
 
+- Strict grounding is prompt-based: the model is instructed to answer only from `files/` and to refuse otherwise, but it is still a language model, so verify critical answers.
+- Only `*.txt` files directly inside `files/` are loaded (no PDFs, Markdown, subfolders, or retrieval/chunking for large collections). Files are read once at startup.
 - Conversation memory is in-process only: it lasts for one REPL session and is never saved to disk. One-shot calls and separate invocations have no memory of earlier runs.
 - Memory is unbounded within a session: the full conversation is sent on every turn (no automatic trimming or summarization); use `/reset` or restart to clear it.
 - Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.

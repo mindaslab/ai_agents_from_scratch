@@ -13,6 +13,13 @@ follow-up questions like "and why?" can use earlier turns as context. The
 history lives only in memory for that run: one-shot invocations start fresh,
 and `/reset` clears the REPL history during a session.
 
+Strict grounding: every request starts with a system message that contains
+all `.txt` files from the `files/` folder and instructs the model to answer
+ONLY from those files. If the files do not contain the answer, the model is
+asked to reply exactly "I don't know based on the provided files." It must
+not use outside knowledge, guesses, or assumptions. No files means no model
+call at all: the CLI reports an error instead.
+
 Requests go to ollama.com, either directly with an API key or through a
 signed-in local Ollama daemon running the same cloud model:
 
@@ -62,6 +69,25 @@ REPL_EXIT_WORDS = {"exit", "quit"}
 # They use a leading slash so a normal question about "resetting" is not
 # mistaken for a command.
 REPL_RESET_WORDS = {"/reset", "/clear"}
+
+# Name of the folder (looked up in the current directory first, then in the
+# project root) that holds the text files used for strict grounding.
+FILES_DIR_NAME = "files"
+
+# Exact reply the model must give when the files do not contain the answer.
+NO_ANSWER_TEXT = "I don't know based on the provided files."
+
+# System instruction prepended to every request, followed by the contents of
+# the files. This is what keeps answers strictly grounded in those files.
+SYSTEM_PROMPT_HEADER = (
+    "You are a strict question-answering assistant.\n"
+    "Rules:\n"
+    "- Answer ONLY using facts contained in the FILES section below.\n"
+    "- Do not use outside knowledge, guesses, or assumptions.\n"
+    f'- If the files do not contain the answer, reply exactly: "{NO_ANSWER_TEXT}"\n'
+    "- Answer concisely and mention the file name when helpful.\n\n"
+    "FILES:\n"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +144,64 @@ def _load_dotenv():
 
 
 # ---------------------------------------------------------------------------
+# Grounding files
+# ---------------------------------------------------------------------------
+
+
+def _files_dir():
+    """Return the `files` folder used as the only knowledge source.
+
+    A `files/` directory in the current working directory wins, so you can
+    point the tool at a different knowledge base just by running it from
+    another directory. Otherwise the project-root `files/` folder (resolved
+    relative to this source file) is used, so the default works from `uv run`
+    invocations in the project root.
+    """
+    cwd_files = Path.cwd() / FILES_DIR_NAME
+    if cwd_files.is_dir():
+        return cwd_files
+    return Path(__file__).resolve().parents[2] / FILES_DIR_NAME
+
+
+def _load_files():
+    """Read all top-level `.txt` files from the `files` folder.
+
+    Returns a list of `(filename, content)` pairs sorted by filename. Only
+    regular `*.txt` files directly inside the folder are included
+    (subdirectories are not searched). Missing or unreadable files/folders
+    are skipped; an empty list tells the caller there is nothing to ground
+    answers in, and the CLI reports an error instead of asking the model.
+    """
+    folder = _files_dir()
+    if not folder.is_dir():
+        return []
+
+    loaded = []
+    for path in sorted(folder.glob("*.txt")):
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        loaded.append((path.name, content))
+    return loaded
+
+
+def _build_system_prompt(files):
+    """Build the system message that carries the strict-grounding rules.
+
+    Each file becomes a labeled section so the model can mention which file
+    an answer came from. This message is regenerated per session and put at
+    the front of every request's `messages` list.
+    """
+    sections = [
+        f"===== FILE: {name} =====\n{content}" for name, content in files
+    ]
+    return SYSTEM_PROMPT_HEADER + "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
 # Clients and requests
 # ---------------------------------------------------------------------------
 
@@ -139,10 +223,11 @@ def _hosted_client(api_key):
 def _ask(client, model, messages):
     """Send `messages` to `model` and stream the answer to stdout.
 
-    `messages` is the full conversation payload: a list of
-    `{"role": "user" | "assistant", "content": "..."}` dicts, containing any
-    earlier turns plus the current question. Including earlier turns is what
-    gives the chat its memory.
+    `messages` is the full conversation payload: the system message with the
+    grounding rules and file contents, plus any earlier user/assistant turns,
+    plus the current question. Including earlier turns is what gives the chat
+    its memory; the system message is what keeps every answer grounded in the
+    files.
 
     `client.chat(..., stream=True)` returns an iterator of `ChatResponse`
     chunks, each carrying a piece of `message.content`. We print each non-empty
@@ -258,10 +343,14 @@ class _Session:
     https://ollama.com. If the key is missing or rejected (HTTP 401/403), the
     session switches permanently to the signed-in local Ollama daemon for the
     rest of this run, so the REPL does not re-send a bad key on every question.
-    The same conversation history is included in the local requests too.
+    The same conversation history and grounding system prompt are included in
+    the local requests too.
     """
 
-    def __init__(self):
+    def __init__(self, files):
+        # Build the strict-grounding system message once for this session from
+        # the `(filename, content)` pairs loaded by `_load_files()`.
+        self._system_prompt = _build_system_prompt(files)
         # Read the key once; .env has already been loaded by main().
         self._api_key = (os.environ.get("OLLAMA_API_KEY") or "").strip()
         # Without a key, skip the hosted attempt entirely.
@@ -293,8 +382,13 @@ class _Session:
         printing an error to stderr.
         """
         user_message = {"role": "user", "content": question}
-        # Snapshot of the full context to send: past messages, then this one.
-        messages = [*self._history, user_message]
+        # Snapshot of the full context to send: the grounding system prompt
+        # first (never stored in history), then past turns, then this question.
+        messages = [
+            {"role": "system", "content": self._system_prompt},
+            *self._history,
+            user_message,
+        ]
 
         answer = self._send(messages)
         if answer is None:
@@ -367,10 +461,13 @@ class _Session:
 # ---------------------------------------------------------------------------
 
 
-def _repl():
-    """Run the interactive prompt loop with in-session conversation memory.
+def _repl(files):
+    """Run the interactive prompt loop with memory and strict grounding.
 
-    Each question is sent with the conversation so far, so follow-ups work.
+    Each question is sent with the conversation so far, so follow-ups work,
+    and with a system message containing the files, so answers must come only
+    from them.
+
     Commands:
       - `/reset` or `/clear` forget the conversation and start fresh
       - `exit`, `quit`, or Ctrl-D leave the loop
@@ -379,10 +476,11 @@ def _repl():
     """
     print(
         f"ask_ollama — {HOSTED_MODEL} via ollama.com\n"
+        f"Answers come strictly from {len(files)} file(s) in the files/ folder. "
         "Follow-up questions include the conversation so far. "
         "Type '/reset' to clear history, 'exit' or Ctrl-D to quit."
     )
-    session = _Session()
+    session = _Session(files)
     while True:
         try:
             question = input("ask> ").strip()
@@ -435,15 +533,27 @@ def main(argv: list[str] | None = None) -> int:
     # Load .env before reading any configuration or credentials.
     _load_dotenv()
 
+    # Strict grounding: every answer must come from the .txt files in the
+    # `files/` folder. Without any source files there is nothing the model is
+    # allowed to answer from, so refuse before asking anything.
+    files = _load_files()
+    if not files:
+        print(
+            f"error: no .txt files found in {_files_dir()}; add text files to "
+            "answer from",
+            file=sys.stderr,
+        )
+        return 1
+
     # Join all positional arguments with spaces, so both quoted questions and
     # unquoted ones work.
     args = sys.argv[1:] if argv is None else argv
     question = " ".join(args).strip()
 
     # One-shot mode from arguments. A fresh session has empty history, so
-    # one-shot answers are not augmented by context.
+    # one-shot answers are not augmented by context (only by the files).
     if question:
-        return 0 if _Session().ask(question) else 1
+        return 0 if _Session(files).ask(question) else 1
 
     # One-shot mode from piped/redirected stdin (not a terminal).
     if not sys.stdin.isatty():
@@ -451,8 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         if not question:
             print('usage: uv run ask "your question"', file=sys.stderr)
             return 2
-        return 0 if _Session().ask(question) else 1
+        return 0 if _Session(files).ask(question) else 1
 
     # No arguments and an interactive terminal: continuous chat prompt with
-    # conversation memory.
-    return _repl()
+    # conversation memory and strict grounding in the files.
+    return _repl(files)
