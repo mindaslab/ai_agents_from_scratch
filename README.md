@@ -2,14 +2,15 @@
 
 A tiny command-line tool that asks a question to **DeepSeek on Ollama Cloud** and streams the answer to your terminal.
 
-It talks directly to the hosted API at `https://ollama.com` using the model `deepseek-v4.1-flash:1214`. If no valid API key is available, it falls back to a locally installed Ollama daemon that is signed in to ollama.com and runs the same cloud model as `deepseek-v4.1-flash:cloud`. Either way, inference happens on ollama.com, not on your machine.
+It is built on the official [`ollama`](https://pypi.org/project/ollama/) Python client library and talks directly to the hosted API at `https://ollama.com` using the model `deepseek-v4.1-flash:1214`. If no valid API key is available, it falls back to a locally installed Ollama daemon that is signed in to ollama.com and runs the same cloud model as `deepseek-v4.1-flash:cloud`. Either way, inference happens on ollama.com, not on your machine.
 
-The implementation uses only the Python standard library — there are no third-party dependencies to download or install.
+The client library handles HTTP, JSON, and streaming, so the implementation stays short: configuration, question input, streamed output, and fallback logic.
 
 ## Requirements
 
 - [`uv`](https://docs.astral.sh/uv/) (any recent version)
 - Python 3.10 or newer (uv can supply it if needed)
+- Network access on first run so uv can install the `ollama` Python package and its dependencies
 - One of:
   - An Ollama API key from <https://ollama.com/settings/keys>, **or**
   - A local Ollama installation signed in to ollama.com (`ollama signin` or the Ollama desktop app)
@@ -36,7 +37,7 @@ The implementation uses only the Python standard library — there are no third-
    uv run ask "Why is the sky blue?"
    ```
 
-`uv` creates the virtual environment, installs this project's two console entry points (`ask` and `ask_ollama`), and runs the command on first use.
+On first use, `uv` creates the virtual environment, installs the project's dependencies (the `ollama` client and its transitive packages), registers the two console entry points (`ask` and `ask_ollama`), and runs the command.
 
 ## Usage
 
@@ -85,10 +86,10 @@ Then `ask "Why is the sky blue?"` works from anywhere.
 
 Configuration comes from `.env` in the current directory, falling back to `./.env` in the project root. **Values in `.env` override variables already exported in your shell**, so a stale key in `~/.zshrc` cannot shadow the project file.
 
-| Variable         | Default                     | Purpose                                                                                     |
-| ---------------- | --------------------------- | ------------------------------------------------------------------------------------------- |
-| `OLLAMA_API_KEY` | _(empty)_                   | API key for direct access to `https://ollama.com`. If empty or rejected, the local fallback is used. |
-| `OLLAMA_HOST`    | `http://localhost:11434`    | Base URL of the local Ollama daemon used by the fallback. A scheme-less `host:port` is accepted. |
+| Variable         | Default                     | Purpose                                                                                              |
+| ---------------- | --------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `OLLAMA_API_KEY` | _(empty)_                   | API key for direct access to `https://ollama.com`. If empty or rejected, the local fallback is used.  |
+| `OLLAMA_HOST`    | `http://localhost:11434`    | Base URL of the local Ollama daemon used by the fallback. A scheme-less `host:port` is accepted.      |
 
 The `.env` parser supports:
 
@@ -114,14 +115,14 @@ OLLAMA_HOST=http://localhost:11434
 flowchart TD
     A[uv run ask question] --> B[Load .env]
     B --> C{OLLAMA_API_KEY set?}
-    C -- Yes --> D[POST https://ollama.com/api/chat]
+    C -- Yes --> D[Client.chat on https://ollama.com]
     C -- No --> G[Use local Ollama fallback]
     D --> E{Success?}
     E -- Yes --> F[Stream answer to stdout]
     E -- 401 or 403 --> G
     E -- Other error --> H[Print error on stderr, exit 1]
     G --> I{Local server reachable?}
-    I -- Yes --> N[POST localhost:11434/api/chat]
+    I -- Yes --> N[Client.chat on localhost:11434]
     I -- No --> J{Local host and ollama CLI available?}
     J -- No --> K[Print error on stderr, exit 1]
     J -- Yes --> L[Start ollama serve and wait up to 10s]
@@ -131,9 +132,38 @@ flowchart TD
     O -- No --> H
 ```
 
-### Request format
+### The client call
 
-Both the hosted API and the local API use the same Ollama chat endpoint:
+The core of the tool is the `ollama` client library:
+
+```python
+import os
+from ollama import Client
+
+client = Client(
+    host="https://ollama.com",
+    headers={"Authorization": "Bearer " + os.environ["OLLAMA_API_KEY"]},
+)
+
+response = client.chat(
+    model="deepseek-v4.1-flash:1214",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(response.message.content)
+```
+
+This project uses `stream=True` so the answer appears progressively as it is generated:
+
+```python
+for chunk in client.chat(
+    model=model,
+    messages=[{"role": "user", "content": question}],
+    stream=True,
+):
+    print(chunk.message.content, end="", flush=True)
+```
+
+Under the hood, `Client.chat` sends:
 
 ```http
 POST /api/chat
@@ -147,14 +177,14 @@ Content-Type: application/json
 }
 ```
 
-With `"stream": true`, the response is newline-delimited JSON (NDJSON). Each line is a JSON object; the tool prints `message.content` from each chunk as it arrives and stops at the final `"done": true` object. In-band errors of the form `{"error": "..."}` are surfaced on stderr with exit code 1.
+The library parses the newline-delimited JSON response into `ChatResponse` objects; the code prints each non-empty `message.content` chunk as it arrives. HTTP errors raise `ollama.ResponseError` with `status_code` and `error` attributes, which the CLI uses to detect rejected keys.
 
 ### Hosted vs. local model names
 
-| Path                          | Endpoint                        | Model                          | Auth                                  |
-| ----------------------------- | ------------------------------- | ------------------------------ | ------------------------------------- |
-| Hosted (preferred)            | `https://ollama.com/api/chat`   | `deepseek-v4.1-flash:1214`     | `OLLAMA_API_KEY` bearer token         |
-| Fallback (signed-in daemon)   | `http://localhost:11434/api/chat` | `deepseek-v4.1-flash:cloud`  | local Ollama sign-in session          |
+| Path                        | Client host                       | Model                        | Auth                            |
+| --------------------------- | --------------------------------- | ---------------------------- | ------------------------------- |
+| Hosted (preferred)          | `https://ollama.com`              | `deepseek-v4.1-flash:1214`   | `OLLAMA_API_KEY` bearer token   |
+| Fallback (signed-in daemon) | `http://localhost:11434` (default)| `deepseek-v4.1-flash:cloud` | local Ollama sign-in session    |
 
 The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model not found`); its cloud alias for the same model is `deepseek-v4.1-flash:cloud`.
 
@@ -162,16 +192,16 @@ The local daemon does not accept `deepseek-v4.1-flash:1214` (it returns `model n
 
 - If `OLLAMA_API_KEY` is missing or empty → go straight to the local fallback.
 - If the hosted API returns `401 Unauthorized` or `403 Forbidden` → print a note to stderr and use the local fallback.
-- Any other hosted error (model error, network outage, etc.) is reported and the tool exits with code 1 instead of silently trying the fallback.
-- If the local server is not reachable and `OLLAMA_HOST` points at localhost and the `ollama` binary exists, the tool starts `ollama serve` detached, waits up to ~10 seconds, and retries.
+- Any other hosted error (unknown model, network outage, etc.) is reported and the tool exits with code 1 instead of silently trying the fallback.
+- If the local server is not reachable, `OLLAMA_HOST` points at localhost, and the `ollama` binary exists, the tool starts `ollama serve` detached, waits up to ~10 seconds, and retries.
 
 ### Exit codes
 
-| Code | Meaning                                        |
-| ---- | ---------------------------------------------- |
-| `0`  | Answer streamed successfully                   |
-| `1`  | Request, authentication, or server error       |
-| `2`  | No question was given (usage error)            |
+| Code | Meaning                                  |
+| ---- | ---------------------------------------- |
+| `0`  | Answer streamed successfully             |
+| `1`  | Request, authentication, or server error |
+| `2`  | No question was given (usage error)      |
 
 ## Troubleshooting
 
@@ -186,9 +216,9 @@ Neither path worked. Either:
 - Set a valid `OLLAMA_API_KEY` in `.env`, or
 - Install/start Ollama and sign in with `ollama signin` (or the Ollama desktop app).
 
-### `error: model 'deepseek-v4.1-flash:1214' not found` via `OLLAMA_HOST`
+### `error: Failed to connect to Ollama...`
 
-You are pointing `OLLAMA_HOST` at a local daemon, which expects `deepseek-v4.1-flash:cloud`. The tool already uses the `:cloud` alias on the local path; this error would only appear if you called the local API manually.
+The `ollama` client raises `ConnectionError` when neither ollama.com nor the local daemon is reachable. Check your network connection, or that Ollama is installed and running for the fallback path.
 
 ### Broken pipe when piping to `head`
 
@@ -198,6 +228,10 @@ You are pointing `OLLAMA_HOST` at a local daemon, which expects `deepseek-v4.1-f
 
 Check that you are editing the `.env` in the project root (the same directory as `pyproject.toml`). Values in `.env` override the shell environment, but a `.env` in the current working directory takes precedence over the project-root one when running from elsewhere.
 
+### First run is slow or fails to download packages
+
+`uv` needs network access to install `ollama` and its transitive dependencies (`httpx`, `pydantic`, ...). Once synced, they are cached in `.venv/` and `uv run` works offline for the Python side (network access to ollama.com is still needed for answers).
+
 ## Project layout
 
 ```text
@@ -205,32 +239,35 @@ start/
 ├── .env                 # Your local config (ignored by git)
 ├── .env.example         # Template for .env
 ├── .gitignore
-├── pyproject.toml       # uv project and console scripts (ask, ask_ollama)
+├── pyproject.toml       # uv project, dependency on ollama, scripts (ask, ask_ollama)
 ├── README.md
+├── uv.lock              # Locked dependency versions
 └── src/
     └── ask_ollama/
-        └── __init__.py  # CLI implementation
+        └── __init__.py  # CLI implementation using ollama.Client
 ```
 
 ## Development
 
-No dependencies need installing; uv syncs the project automatically.
-
 ```sh
+# Install/sync dependencies into .venv
+uv sync
+
 # Run from a checkout
 uv run ask "hello"
 
 # Verify the module compiles cleanly
 uv run python -m compileall -q src
 
-# Show the installed console scripts
-uv run -- python -c "import ask_ollama, inspect; print(inspect.getsourcefile(ask_ollama))"
+# Add or upgrade the client library
+uv add ollama
+uv lock --upgrade-package ollama
 ```
 
-To change the model, edit `HOSTED_MODEL` / `LOCAL_MODEL` at the top of `src/ask_ollama/__init__.py`.
+To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`.
 
 ## Limitations
 
 - Single-turn only: each invocation sends one user message; there is no conversation history or system prompt option.
-- Streaming only: the tool always requests `stream: true` and prints chunks as they arrive.
+- Streaming only: the tool always requests `stream=True` and prints chunks as they arrive.
 - No tool calling, vision, or other capabilities are exposed — it just sends a text question and prints the answer.
