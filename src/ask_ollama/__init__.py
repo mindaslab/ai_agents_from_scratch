@@ -8,12 +8,38 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 HOSTED_URL = "https://ollama.com/api/chat"
 HOSTED_MODEL = "deepseek-v4.1-flash:1214"
-LOCAL_HOST = (os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")
-LOCAL_URL = f"{LOCAL_HOST}/api/chat"
 LOCAL_MODEL = "deepseek-v4.1-flash:cloud"
+DEFAULT_LOCAL_HOST = "http://localhost:11434"
+
+
+def _load_dotenv():
+    """Load KEY=VALUE pairs from .env, letting it override the shell environment."""
+    path = Path.cwd() / ".env"
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[2] / ".env"
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if key:
+            os.environ[key] = value
 
 
 def _chat(url, model, question, api_key=None):
@@ -58,18 +84,25 @@ def _chat(url, model, question, api_key=None):
     return 0, None
 
 
+def _local_endpoint():
+    host = (os.environ.get("OLLAMA_HOST") or DEFAULT_LOCAL_HOST).strip().rstrip("/")
+    if "://" not in host:
+        host = f"http://{host}"
+    return host
+
+
 def _is_local(host):
     return any(h in host for h in ("localhost", "127.0.0.1", "::1"))
 
 
-def _ensure_local_server():
+def _ensure_local_server(local_host):
     """Make sure the local Ollama server is reachable, starting it if needed."""
     try:
-        urllib.request.urlopen(f"{LOCAL_HOST}/api/tags", timeout=3).close()
+        urllib.request.urlopen(f"{local_host}/api/tags", timeout=3).close()
         return True
     except Exception:
         pass
-    if not _is_local(LOCAL_HOST) or shutil.which("ollama") is None:
+    if not _is_local(local_host) or shutil.which("ollama") is None:
         return False
     subprocess.Popen(
         ["ollama", "serve"],
@@ -81,7 +114,7 @@ def _ensure_local_server():
     for _ in range(50):
         time.sleep(0.2)
         try:
-            urllib.request.urlopen(f"{LOCAL_HOST}/api/tags", timeout=3).close()
+            urllib.request.urlopen(f"{local_host}/api/tags", timeout=3).close()
             return True
         except Exception:
             continue
@@ -89,6 +122,8 @@ def _ensure_local_server():
 
 
 def main(argv: list[str] | None = None) -> int:
+    _load_dotenv()
+
     args = sys.argv[1:] if argv is None else argv
     question = " ".join(args).strip()
     if not question and not sys.stdin.isatty():
@@ -113,16 +148,17 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
-    if not _ensure_local_server():
+    local_host = _local_endpoint()
+    if not _ensure_local_server(local_host):
         detail = f" ({hosted_error})" if hosted_error else ""
         print(
             f"error: could not reach ollama.com{detail} or a local Ollama server at "
-            f"{LOCAL_HOST}; set a valid OLLAMA_API_KEY or start Ollama",
+            f"{local_host}; set a valid OLLAMA_API_KEY or start Ollama",
             file=sys.stderr,
         )
         return 1
 
-    status, error = _chat(LOCAL_URL, LOCAL_MODEL, question)
+    status, error = _chat(f"{local_host}/api/chat", LOCAL_MODEL, question)
     if status == 0:
         print()
         return 0
