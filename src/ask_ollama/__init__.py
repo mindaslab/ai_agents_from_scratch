@@ -14,6 +14,10 @@ with:
    `deepseek-v4.1-flash:cloud`. Inference still runs on ollama.com; the local
    daemon just supplies the signed-in authentication and starts itself if
    needed.
+
+Every invocation that talks to a model writes a human-friendly Markdown log
+to `logs/YYYY-MM-DD-HH-MM-SS.md`: the question, each prompt attempted
+(hosted first, then local fallback if needed), and the response or error.
 """
 
 import os
@@ -21,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 # `Client` is the synchronous client for the Ollama HTTP API (`/api/chat`,
@@ -48,6 +53,11 @@ DEFAULT_LOCAL_HOST = "http://localhost:11434"
 # Upper bound for the streaming request, in seconds, so a stuck connection
 # cannot hang the CLI forever.
 REQUEST_TIMEOUT = 300
+
+# Directory where human-friendly Markdown logs are written, one file per
+# invocation. It lives in the project root (next to pyproject.toml) and is
+# ignored by git via `.gitignore`.
+LOGS_DIR = Path(__file__).resolve().parents[2] / "logs"
 
 
 # ---------------------------------------------------------------------------
@@ -123,12 +133,14 @@ def _hosted_client(api_key):
 
 
 def _ask(client, model, question):
-    """Send one question to `model` through `client` and stream the answer.
+    """Send one question to `model` through `client`; stream and return the answer.
 
     `client.chat(..., stream=True)` returns an iterator of `ChatResponse`
     chunks, each carrying a piece of `message.content`. We print each non-empty
-    piece as it arrives and flush immediately so the answer appears live.
+    piece as it arrives and flush immediately so the answer appears live, while
+    collecting the pieces so the full answer can be returned for logging.
     """
+    parts = []
     try:
         for chunk in client.chat(
             model=model,
@@ -137,6 +149,7 @@ def _ask(client, model, question):
         ):
             content = chunk.message.content
             if content:
+                parts.append(content)
                 print(content, end="", flush=True)
         print()  # Finish the streamed answer with a newline.
     except BrokenPipeError:
@@ -148,7 +161,116 @@ def _ask(client, model, question):
             os.dup2(devnull, sys.stdout.fileno())
         except OSError:
             pass
-        return
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+
+def _code_block(text, language="text"):
+    """Wrap `text` in a Markdown code fence that cannot be broken by content."""
+    text = str(text or "")
+    fence = "```"
+    while fence in text:
+        fence += "`"
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def _new_log(question):
+    """Create the in-memory record for one CLI invocation."""
+    return {
+        "started_at": datetime.now(),
+        "question": question,
+        "attempts": [],
+    }
+
+
+def _record_attempt(log, label, url, model, status, error, answer, question):
+    """Add one model attempt (prompt + response/error) to `log`."""
+    log["attempts"].append(
+        {
+            "label": label,
+            "url": url,
+            "model": model,
+            "status": status,
+            "error": error,
+            "answer": answer,
+            # This matches the `messages` field sent in `_ask`'s chat call.
+            "messages": [{"role": "user", "content": question}],
+        }
+    )
+
+
+def _format_log(log):
+    """Render a log record as human-readable Markdown."""
+    lines = [
+        "# ask_ollama log",
+        "",
+        f"- **Started:** "
+        f"{log['started_at'].astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- **Attempts:** {len(log['attempts'])}",
+        "",
+        "## Question",
+        "",
+        _code_block(log["question"]),
+        "",
+    ]
+
+    for index, attempt in enumerate(log["attempts"], start=1):
+        lines.append(f"## Attempt {index} — {attempt['label']}")
+        lines.append("")
+        lines.append(f"- **Endpoint:** `{attempt['url']}`")
+        lines.append(f"- **Model:** `{attempt['model']}`")
+        if attempt["status"] == 0:
+            lines.append("- **Status:** success")
+        else:
+            lines.append(
+                f"- **Status:** error ({attempt['status']}): {attempt['error']}"
+            )
+        lines.append("")
+        lines.append("### Prompt sent to model")
+        lines.append("")
+        for message_index, message in enumerate(attempt["messages"], start=1):
+            lines.append(f"#### {message_index}. {message['role']}")
+            lines.append("")
+            lines.append(_code_block(message.get("content", "")))
+            lines.append("")
+
+        if attempt["status"] == 0:
+            lines.append("### Response")
+            lines.append("")
+            answer = attempt.get("answer", "")
+            lines.append(_code_block(answer) if answer else "_no content_")
+        else:
+            lines.append("### Error")
+            lines.append("")
+            lines.append(_code_block(attempt.get("error", "")))
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _write_log(log):
+    """Write `log` to `logs/YYYY-MM-DD-HH-MM-SS.md`; never fail the request."""
+    if not log["attempts"]:
+        return None
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        # Local time: e.g. logs/2026-12-27-18-30-00.md. If two runs happen in
+        # the same second, add -2, -3, ... so nothing is overwritten.
+        base = log["started_at"].strftime("%Y-%m-%d-%H-%M-%S")
+        path = LOGS_DIR / f"{base}.md"
+        counter = 2
+        while path.exists():
+            path = LOGS_DIR / f"{base}-{counter}.md"
+            counter += 1
+        path.write_text(_format_log(log), encoding="utf-8")
+        return path
+    except OSError as e:
+        print(f"warning: could not write log file: {e}", file=sys.stderr)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -246,21 +368,48 @@ def main(argv: list[str] | None = None) -> int:
         print('usage: uv run ask "your question"', file=sys.stderr)
         return 2
 
+    # Collect everything for this invocation so it can be written to a single
+    # Markdown log file under logs/ at the end.
+    log = _new_log(question)
+
     # --- Preferred path: direct hosted API on ollama.com -------------------
     # Try this only when an API key is configured. A rejected key (401) or a
     # forbidden key (403) falls back to the signed-in local Ollama; any other
     # error is reported directly.
     hosted_error = None
+    hosted_url = f"{HOSTED_HOST}/api/chat"
     api_key = (os.environ.get("OLLAMA_API_KEY") or "").strip()
     if api_key:
         try:
             with _hosted_client(api_key) as client:
-                _ask(client, HOSTED_MODEL, question)
+                answer = _ask(client, HOSTED_MODEL, question)
+            _record_attempt(
+                log,
+                "hosted",
+                hosted_url,
+                HOSTED_MODEL,
+                0,
+                None,
+                answer,
+                question,
+            )
+            _write_log(log)
             return 0
         except ResponseError as e:
             # HTTP error from ollama.com: e.status_code is the HTTP status and
             # e.error is the server's message (e.g. "Unauthorized").
+            _record_attempt(
+                log,
+                "hosted",
+                hosted_url,
+                HOSTED_MODEL,
+                e.status_code,
+                str(e.error),
+                "",
+                question,
+            )
             if e.status_code not in (401, 403):
+                _write_log(log)
                 print(f"error: {e}", file=sys.stderr)
                 return 1
             hosted_error = str(e.error)
@@ -271,6 +420,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as e:
             # Network errors, timeouts, or unexpected client failures.
+            _record_attempt(
+                log,
+                "hosted",
+                hosted_url,
+                HOSTED_MODEL,
+                1,
+                str(e),
+                "",
+                question,
+            )
+            _write_log(log)
             print(f"error: {e}", file=sys.stderr)
             return 1
 
@@ -279,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     # signed-in session and forwards the `:cloud` model request.
     local_host = _local_endpoint()
     if not _ensure_local_server(local_host):
+        _write_log(log)
         detail = f" ({hosted_error})" if hosted_error else ""
         print(
             f"error: could not reach ollama.com{detail} or a local Ollama server at "
@@ -287,10 +448,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    local_url = f"{local_host}/api/chat"
     try:
         with Client(host=local_host, timeout=REQUEST_TIMEOUT) as client:
-            _ask(client, LOCAL_MODEL, question)
+            answer = _ask(client, LOCAL_MODEL, question)
+        _record_attempt(
+            log,
+            "local Ollama",
+            local_url,
+            LOCAL_MODEL,
+            0,
+            None,
+            answer,
+            question,
+        )
+        _write_log(log)
+        return 0
     except Exception as e:
+        _record_attempt(
+            log,
+            "local Ollama",
+            local_url,
+            LOCAL_MODEL,
+            1,
+            str(e),
+            "",
+            question,
+        )
+        _write_log(log)
         print(f"error: {e}", file=sys.stderr)
         return 1
-    return 0
