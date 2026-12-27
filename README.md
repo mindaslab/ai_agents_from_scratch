@@ -154,6 +154,8 @@ Details:
 - The prompt/response content is stored verbatim, so logs can contain sensitive text; review or delete them as needed.
 - If the log cannot be written (for example a permission error), the CLI prints a warning to stderr and still returns the model's answer.
 
+The logging implementation lives in `src/ask_ollama/log.py` as a small `Transcript` class: `__init__.py` creates `Transcript(question)`, calls `record_attempt(...)` for each hosted/local attempt, and calls `save()`. Keep Markdown formatting and filename rules in `log.py` when changing the format.
+
 ## Configuration
 
 Configuration comes from `.env` in the current directory, falling back to `./.env` in the project root. **Values in `.env` override variables already exported in your shell**, so a stale key in `~/.zshrc` cannot shadow the project file.
@@ -317,7 +319,8 @@ start/
 ├── uv.lock              # Locked dependency versions
 └── src/
     └── ask_ollama/
-        └── __init__.py  # CLI implementation using ollama.Client
+        ├── __init__.py  # CLI: config, requests, fallback
+        └── log.py       # Transcript class and Markdown log formatting
 ```
 
 ## Development
@@ -337,7 +340,7 @@ uv add ollama
 uv lock --upgrade-package ollama
 ```
 
-To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. Log files are written under `LOGS_DIR` (`logs/` in the project root); inspect them with `ls -t logs/` and `cat logs/<file>.md`.
+To change the model or timeout, edit `HOSTED_MODEL`, `LOCAL_MODEL`, and `REQUEST_TIMEOUT` at the top of `src/ask_ollama/__init__.py`. Log files are written under `LOGS_DIR` in `src/ask_ollama/log.py` (`logs/` in the project root); inspect them with `ls -t logs/` and `cat logs/<file>.md`.
 
 ## Limitations
 
