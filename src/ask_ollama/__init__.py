@@ -27,6 +27,15 @@ signed-in local Ollama daemon running the same cloud model:
     and `Authorization: Bearer <OLLAMA_API_KEY>`.
   - Fallback: local daemon at OLLAMA_HOST with `deepseek-v4.1-flash:cloud`
     (the local alias for the same cloud model), using the signed-in session.
+
+Every session that talks to a model writes one human-friendly Markdown log
+to `logs/YYYY-MM-DD-HH-MM-SS.md` (timestamped at session start): a one-shot
+invocation is one session with one question, and a REPL run appends every
+question as an Exchange section in the same file. Each attempt logs the full
+prompt sent to the model (grounding system prompt with the files, plus
+conversation history and the new question), and the response or error. The
+logging implementation lives in `ask_ollama.log` (`Transcript` class), so
+this file only records attempts and asks it to save.
 """
 
 import os
@@ -40,6 +49,8 @@ from pathlib import Path
 # `/api/tags`, ...). `ResponseError` is raised for HTTP-level failures and
 # carries the status code and the server's error message.
 from ollama import Client, ResponseError
+
+from .log import Transcript
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -345,6 +356,11 @@ class _Session:
     rest of this run, so the REPL does not re-send a bad key on every question.
     The same conversation history and grounding system prompt are included in
     the local requests too.
+
+    Logging: one `Transcript` for the whole session; `ask()` starts a new
+    Exchange section and `_send()` records each attempt (with the full prompt
+    messages: grounding system prompt + history + question) and saves the
+    session log file.
     """
 
     def __init__(self, files):
@@ -364,6 +380,10 @@ class _Session:
         # In-memory conversation history: earlier turns sent as context on
         # every later question. Starts empty for every new `_Session`.
         self._history = []
+        # One transcript for the whole session: one-shot invocation, or one
+        # REPL run from startup to exit. Every question is appended as an
+        # exchange in the same `logs/YYYY-MM-DD-HH-MM-SS.md` file.
+        self._transcript = Transcript()
 
     def reset(self):
         """Forget the conversation so far; the next question starts fresh."""
@@ -380,6 +400,11 @@ class _Session:
 
         Returns True when an answer was streamed successfully, False after
         printing an error to stderr.
+
+        Logging is per session, not per call: each question starts a new
+        `Exchange` section in this session's single transcript, which is
+        written to `logs/YYYY-MM-DD-HH-MM-SS.md` (timestamped at session start)
+        and updated after each question.
         """
         user_message = {"role": "user", "content": question}
         # Snapshot of the full context to send: the grounding system prompt
@@ -389,6 +414,9 @@ class _Session:
             *self._history,
             user_message,
         ]
+
+        # Append this question as a new exchange in the session transcript.
+        self._transcript.begin_exchange(question)
 
         answer = self._send(messages)
         if answer is None:
@@ -402,21 +430,47 @@ class _Session:
     def _send(self, messages):
         """Send `messages` through the hosted or local backend.
 
-        Returns the assistant's answer text on success, or None after printing
-        an error to stderr. Handles the hosted-to-local fallback described in
-        the class docstring.
+        Records each attempt (full prompt messages, status, response/error) in
+        this session's transcript and saves the session log file. Returns the
+        assistant's answer text on success, or None after printing an error to
+        stderr. Handles the hosted-to-local fallback described in the class
+        docstring.
         """
+        log = self._transcript
+        hosted_url = f"{HOSTED_HOST}/api/chat"
+
         # --- Preferred path: direct hosted API on ollama.com ----------------
         if not self._use_local:
             try:
                 with _hosted_client(self._api_key) as client:
-                    return _ask(client, HOSTED_MODEL, messages)
+                    answer = _ask(client, HOSTED_MODEL, messages)
+                log.record_attempt(
+                    label="hosted",
+                    url=hosted_url,
+                    model=HOSTED_MODEL,
+                    status=0,
+                    error=None,
+                    response=answer,
+                    messages=messages,
+                )
+                log.save()
+                return answer
             except ResponseError as e:
                 # HTTP error from ollama.com: e.status_code is the HTTP status
                 # and e.error is the server's message (e.g. "Unauthorized").
                 # 401/403 mean the key is bad or lacks permission, so fall
                 # back to local; anything else is a real error.
+                log.record_attempt(
+                    label="hosted",
+                    url=hosted_url,
+                    model=HOSTED_MODEL,
+                    status=e.status_code,
+                    error=str(e.error),
+                    response="",
+                    messages=messages,
+                )
                 if e.status_code not in (401, 403):
+                    log.save()
                     print(f"error: {e}", file=sys.stderr)
                     return None
                 self._hosted_error = str(e.error)
@@ -428,6 +482,16 @@ class _Session:
                 )
             except Exception as e:
                 # Network errors, timeouts, or unexpected client failures.
+                log.record_attempt(
+                    label="hosted",
+                    url=hosted_url,
+                    model=HOSTED_MODEL,
+                    status=1,
+                    error=str(e),
+                    response="",
+                    messages=messages,
+                )
+                log.save()
                 print(f"error: {e}", file=sys.stderr)
                 return None
 
@@ -437,6 +501,7 @@ class _Session:
         if not self._local_ready:
             self._local_ready = _ensure_local_server(self._local_host)
             if not self._local_ready:
+                log.save()
                 detail = f" ({self._hosted_error})" if self._hosted_error else ""
                 print(
                     f"error: could not reach ollama.com{detail} or a local Ollama "
@@ -446,12 +511,34 @@ class _Session:
                 )
                 return None
 
+        local_url = f"{self._local_host}/api/chat"
         try:
             with Client(host=self._local_host, timeout=REQUEST_TIMEOUT) as client:
-                return _ask(client, LOCAL_MODEL, messages)
+                answer = _ask(client, LOCAL_MODEL, messages)
+            log.record_attempt(
+                label="local Ollama",
+                url=local_url,
+                model=LOCAL_MODEL,
+                status=0,
+                error=None,
+                response=answer,
+                messages=messages,
+            )
+            log.save()
+            return answer
         except Exception as e:
             # Mark the daemon as unverified so the next turn re-checks it.
             self._local_ready = False
+            log.record_attempt(
+                label="local Ollama",
+                url=local_url,
+                model=LOCAL_MODEL,
+                status=1,
+                error=str(e),
+                response="",
+                messages=messages,
+            )
+            log.save()
             print(f"error: {e}", file=sys.stderr)
             return None
 
