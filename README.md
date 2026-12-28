@@ -423,6 +423,41 @@ Important details to understand:
 - **History**: in the REPL, only the final user question and final assistant answer are stored in `_history`. Intermediate assistant/tool messages exist only in the local `messages` list for that question; the next question does not replay old tool outputs.
 - **Fallback**: the same loop and tools are used for the local signed-in Ollama fallback model.
 
+### When does the agent stop?
+
+There is no explicit "stop" message or tool call. The agent stops because of three rules, at three different levels:
+
+| Level | Stop condition | Where in the code |
+| ----- | -------------- | ----------------- |
+| One model turn | The model replies with text and **no `tool_calls`**. The absence of tool calls is the model's signal that it is done and that its content is the final answer. | `_ask`: `if not tool_calls: return content` |
+| One question (hard bound) | If `MAX_TOOL_ROUNDS` (8) rounds all request tools, the loop makes one final request with `tools=None`. With no tools available the model can only return text, so the loop always ends. | `_ask` safety valve, logged as `Round N — tools disabled` |
+| REPL session | The user types `exit`/`quit` or presses Ctrl-D. Ctrl-C at the prompt exits; Ctrl-C while an answer streams cancels only that turn; `/reset` clears memory but keeps the REPL running. A one-shot invocation exits after its single answer. | `_repl()`, `main()` |
+
+The loop only continues when the model actually returns tool calls:
+
+```python
+for _ in range(MAX_TOOL_ROUNDS):
+    content, tool_calls, thinking = _stream_turn(client, model, messages, tools=[run_shell])
+    if not tool_calls:
+        return content  # STOP: model answered with text and asked for no tool
+
+    # tool_calls is non-empty -> execute them, append results, then loop again
+    ...
+
+# SAFETY VALVE: 8 rounds all asked for tools; remove tools so the model must answer
+content, _, _ = _stream_turn(client, model, messages, tools=None)
+return content
+```
+
+In practice:
+
+- A simple question ("What is 2+2?") usually produces no tool calls, so the first round returns immediately.
+- A shell question ("list files and summarize them") may call `run_shell` in round 1. The CLI executes the command, appends the result as a `role: "tool"` message, and calls the model again. When the model finally replies with text and no tool calls, that text is the final answer.
+- Tool errors (unknown tool, empty command, timeout) are returned to the model as `role: "tool"` results, not loop failures; the model can retry or decide to answer and stop.
+- The cap protects against a model that never stops requesting tools. Passing `tools=None` removes the option to call tools, so the model cannot request another round and must produce text.
+- `MAX_TOOL_ROUNDS` is counted per question, not per REPL session: each new question starts with a fresh round count.
+- In the session log (`logs/*.md`), the normal stop appears as the last round's `**Final answer**` with no `*Tool calls*`; the forced stop appears as `##### Round N — tools disabled` followed by the answer.
+
 ### Step 4: executing a command (`run_shell`)
 
 ```python
