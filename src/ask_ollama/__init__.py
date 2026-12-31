@@ -22,6 +22,12 @@ model answers without a tool call (bounded by `MAX_TOOL_ROUNDS`). Commands run
 with your user permissions in the current working directory; see the README's
 "Shell access" guide for the full walkthrough and safety notes.
 
+Browser access: the agent also has Playwright-backed `browser_*` tools
+(`browser_open`, `browser_click`, `browser_type`, `browser_text`,
+`browser_eval`, etc.) from `ask_ollama.browser`. They share one lazily started
+Chromium page per session, so the model can open a site, inspect it, click,
+type, run JavaScript, and take screenshots across multiple tool rounds.
+
 Requests go to ollama.com, either directly with an API key or through a
 signed-in local Ollama daemon running the same cloud model:
 
@@ -40,6 +46,7 @@ implementation lives in `ask_ollama.log` (`Transcript` class), so this file
 only records attempts and asks it to save.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -52,6 +59,7 @@ from pathlib import Path
 # carries the status code and the server's error message.
 from ollama import Client, ResponseError
 
+from .browser import BrowserSession
 from .log import Transcript, messages_for_log
 
 # ---------------------------------------------------------------------------
@@ -222,14 +230,30 @@ def run_shell(command: str) -> str:
     )
 
 
-def _show_tool_activity(command, result):
-    """Echo the command and a short result preview to stderr.
+def _show_tool_activity(name, arguments, result):
+    """Echo the tool call and a short result preview to stderr.
 
-    Showing every command makes the agent's shell access auditable. The trace
+    Showing every tool call makes the agent's actions auditable. The trace
     goes to stderr so stdout carries only the model's final answer (and pipes
     like `uv run ask ... | head` stay clean).
+
+    `run_shell` keeps its familiar `$ <command>` line; other tools show as
+    `[tool_name] {json arguments}`.
     """
-    print(f"$ {command}", file=sys.stderr)
+    if name == "run_shell":
+        command = (
+            str(arguments.get("command", ""))
+            if hasattr(arguments, "get")
+            else ""
+        )
+        print(f"$ {command}", file=sys.stderr)
+    else:
+        shown = dict(arguments) if hasattr(arguments, "items") else arguments
+        try:
+            shown_text = json.dumps(shown, ensure_ascii=False, default=str)
+        except Exception:
+            shown_text = str(shown)
+        print(f"[{name}] {shown_text}", file=sys.stderr)
     preview = result
     if len(preview) > MAX_TRACE_CHARS:
         preview = preview[:MAX_TRACE_CHARS] + "\n... [truncated]"
@@ -314,7 +338,7 @@ def _new_round_log(messages, tools_off=False):
     }
 
 
-def _ask(client, model, messages, trace=None):
+def _ask(client, model, messages, trace=None, tools=None):
     """Run the agent loop for `messages`; stream and return the final answer.
 
     `messages` is the working payload: earlier user/assistant turns plus the
@@ -323,10 +347,16 @@ def _ask(client, model, messages, trace=None):
     list; the caller's stored conversation history is separate and receives
     only the final user question and final assistant answer.
 
-    Each iteration asks the model with the `run_shell` tool attached. If the
-    model replies with tool calls, we run those commands, append their outputs
-    as `role: "tool"` messages, and call the model again. When the model
-    responds without tool calls, its content is the final answer. After
+    `tools` is a mapping of tool name -> callable (default: just `run_shell`).
+    The callables are passed to the ollama client, which converts each one's
+    signature and docstring into a JSON-schema tool definition. This module
+    supplies `run_shell` plus the `browser_*` bound methods from
+    `BrowserSession` in `_Session`.
+
+    Each iteration asks the model with all tools attached. If the model
+    replies with tool calls, we invoke the matching callable, append the
+    result as a `role: "tool"` message, and call the model again. When the
+    model responds without tool calls, its content is the final answer. After
     MAX_TOOL_ROUNDS tool rounds the loop makes one last tools-free request so
     the model must answer. Returns the final answer text.
 
@@ -334,6 +364,8 @@ def _ask(client, model, messages, trace=None):
     response content/thinking/tool calls, tool results) is appended to it so
     `_Session` can write the agent's full reasoning trace to the log file.
     """
+    tool_map = tools if tools is not None else {"run_shell": run_shell}
+    tool_list = list(tool_map.values())
     try:
         for _ in range(MAX_TOOL_ROUNDS):
             round_log = _new_round_log(messages)
@@ -341,7 +373,7 @@ def _ask(client, model, messages, trace=None):
                 trace.append(round_log)
 
             content, tool_calls, thinking = _stream_turn(
-                client, model, messages, tools=[run_shell]
+                client, model, messages, tools=tool_list
             )
             round_log["content"] = content
             round_log["thinking"] = thinking
@@ -367,17 +399,14 @@ def _ask(client, model, messages, trace=None):
             messages.append(assistant_message)
 
             # Execute every requested call in order and append its result as a
-            # "tool" message. Only `run_shell` exists; unknown names get an
-            # explanatory error so the model can recover on the next round.
+            # "tool" message. `run_shell` gets an extra non-empty-command
+            # guard; every other callable in `tool_map` is invoked with the
+            # model's arguments (keyword arguments). Exceptions and unknown
+            # names become error strings so the model can recover next round.
             for call in tool_calls:
                 name = call.function.name
                 arguments = call.function.arguments or {}
-                if name != "run_shell":
-                    result = f"error: unknown tool '{name}'"
-                    print(
-                        f"[tool] unknown tool requested: {name}", file=sys.stderr
-                    )
-                else:
+                if name == "run_shell":
                     command = (
                         str(arguments.get("command", ""))
                         if hasattr(arguments, "get")
@@ -385,15 +414,21 @@ def _ask(client, model, messages, trace=None):
                     )
                     if not command.strip():
                         result = "error: run_shell requires a non-empty 'command'"
-                        print(
-                            "[tool] run_shell called without a command",
-                            file=sys.stderr,
-                        )
                     else:
-                        # The one place shell access really happens:
-                        # execute, show the trace, and hand the result back.
+                        # The one place shell access really happens.
                         result = run_shell(command)
-                        _show_tool_activity(command, result)
+                elif name in tool_map:
+                    func = tool_map[name]
+                    try:
+                        if hasattr(arguments, "items"):
+                            result = func(**dict(arguments))
+                        else:
+                            result = func()
+                    except Exception as e:
+                        result = f"error: {name} raised: {e}"
+                else:
+                    result = f"error: unknown tool '{name}'"
+                _show_tool_activity(name, arguments, result)
                 round_log["tool_results"].append(
                     {"name": name, "arguments": arguments, "result": result}
                 )
@@ -515,6 +550,10 @@ class _Session:
     Exchange section and `_send()` records each attempt (with per-round agent
     trace: prompts, tool calls/results, response/error) and saves the session
     log file.
+
+    Tools: `_tool_map` exposes `run_shell` plus the Playwright-backed
+    `browser_*` methods. One `BrowserSession` is shared for the whole session
+    and launches Chromium lazily on the first browser tool call.
     """
 
     def __init__(self):
@@ -535,6 +574,16 @@ class _Session:
         # REPL run from startup to exit. Every question is appended as an
         # exchange in the same `logs/YYYY-MM-DD-HH-MM-SS.md` file.
         self._transcript = Transcript()
+        # Playwright browser session, started lazily only when the model calls
+        # a browser_* tool. The same page/cookies persist across tool rounds
+        # and REPL questions within this session.
+        self._browser = BrowserSession()
+        # Tools exposed to the model: name -> callable. The ollama client turns
+        # each callable's signature/docstring into a JSON-schema tool; the
+        # function name is what comes back in `call.function.name` for dispatch.
+        self._tool_map = {"run_shell": run_shell}
+        for func in self._browser.tool_functions():
+            self._tool_map[func.__name__] = func
 
     def reset(self):
         """Forget the conversation so far; the next question starts fresh."""
@@ -590,7 +639,13 @@ class _Session:
             trace = []
             try:
                 with _hosted_client(self._api_key) as client:
-                    answer = _ask(client, HOSTED_MODEL, messages, trace=trace)
+                    answer = _ask(
+                        client,
+                        HOSTED_MODEL,
+                        messages,
+                        trace=trace,
+                        tools=self._tool_map,
+                    )
                 log.record_attempt(
                     label="hosted",
                     url=hosted_url,
@@ -665,7 +720,13 @@ class _Session:
         trace = []
         try:
             with Client(host=self._local_host, timeout=REQUEST_TIMEOUT) as client:
-                answer = _ask(client, LOCAL_MODEL, messages, trace=trace)
+                answer = _ask(
+                    client,
+                    LOCAL_MODEL,
+                    messages,
+                    trace=trace,
+                    tools=self._tool_map,
+                )
             log.record_attempt(
                 label="local Ollama",
                 url=local_url,
